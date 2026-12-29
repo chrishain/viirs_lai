@@ -1,0 +1,14 @@
+# downloaded tiles and generated composites
+/data/
+/output/
+*.h5
+*.tif
+
+# local login and client settings
+.netrc
+_netrc
+.dodsrc
+.urs_cookies
+
+__pycache__/
+.pytest_cache/
