@@ -12,3 +12,6 @@ _netrc
 
 __pycache__/
 .pytest_cache/
+
+# pipeline run folders
+/run*/

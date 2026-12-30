@@ -184,43 +184,59 @@ def masked_tile(path, qc_opts):
         return _masked_tile(str(path), key)
 
 
+def source_window(tiles, grid, read, fills):
+    """Mosaic the parts of tiles that lie under a lat/lon grid, on the native grid.
+
+    tiles: (h, v, key) items; read(key) returns one full-tile array per entry in fills.
+    Returns (arrays, transform), or None where no tile covers the grid.
+    """
+    left, bottom, right, top = sinu_bounds(grid)
+    margin = 8 * TILE_M / 2400  # a few extra source pixels for resampling
+    near = (left - margin, bottom - margin, right + margin, top + margin)
+    out = None
+    for h, v, key in tiles:
+        if not tile_overlaps(h, v, near):
+            continue
+        layers = read(key)
+        n = layers[0].shape[0]
+        px = TILE_M / n
+        if out is None:  # source window, in pixels of the global sinusoidal grid
+            pad = max(8, math.ceil(2 * grid[0].a / math.degrees(px / RADIUS)))
+            c0, c1 = math.floor((left - X0) / px) - pad, math.ceil((right - X0) / px) + pad
+            r0, r1 = math.floor((Y0 - top) / px) - pad, math.ceil((Y0 - bottom) / px) + pad
+            out = [np.full((r1 - r0, c1 - c0), fill, a.dtype) for a, fill in zip(layers, fills)]
+        tr, tc = v * n, h * n
+        ra, rb, ca, cb = max(r0, tr), min(r1, tr + n), max(c0, tc), min(c1, tc + n)
+        if ra < rb and ca < cb:
+            for a, layer in zip(out, layers):
+                a[ra - r0:rb - r0, ca - c0:cb - c0] = layer[ra - tr:rb - tr, ca - tc:cb - tc]
+    if out is None:
+        return None
+    return out, from_origin(X0 + c0 * px, Y0 - r0 * px, px, px)
+
+
 def sensor_mosaic(paths, grid, qc_opts, resampling):
     """Mask at native resolution, mosaic the tiles under the grid, then reproject once.
 
     Reprojecting the mosaic (not each tile) avoids seams at tile edges.
     Returns None where no tile covers the grid.
     """
-    transform, width, height = grid
-    left, bottom, right, top = sinu_bounds(grid)
-    lai = None
-    for p in paths:
-        i = parse_name(Path(p).name)
-        margin = 8 * TILE_M / 2400  # a few extra source pixels for resampling
-        near = (left - margin, bottom - margin, right + margin, top + margin)
-        if not tile_overlaps(i["h"], i["v"], near):
-            continue
-        dn, cls, scale = masked_tile(p, qc_opts)
-        n = dn.shape[0]
-        px = TILE_M / n
-        if lai is None:  # source window, in pixels of the global sinusoidal grid
-            pad = max(8, math.ceil(2 * transform.a / math.degrees(px / RADIUS)))
-            c0, c1 = math.floor((left - X0) / px) - pad, math.ceil((right - X0) / px) + pad
-            r0, r1 = math.floor((Y0 - top) / px) - pad, math.ceil((Y0 - bottom) / px) + pad
-            lai = np.full((r1 - r0, c1 - c0), NODATA, "float32")
-            scf = np.full(lai.shape, QC_NODATA, "uint8")
-        tr, tc = i["v"] * n, i["h"] * n
-        ra, rb, ca, cb = max(r0, tr), min(r1, tr + n), max(c0, tc), min(c1, tc + n)
-        if ra >= rb or ca >= cb:
-            continue
-        src_part, dst_part = np.s_[ra - tr:rb - tr, ca - tc:cb - tc], np.s_[ra - r0:rb - r0, ca - c0:cb - c0]
-        part = dn[src_part]
-        lai[dst_part] = np.where(part != QC_NODATA, part * np.float32(scale), NODATA)
-        scf[dst_part] = cls[src_part]
-    if lai is None or not (scf != QC_NODATA).any():
+    def read(path):
+        dn, cls, scale = masked_tile(path, qc_opts)
+        return np.where(dn != QC_NODATA, dn * np.float32(scale), np.float32(NODATA)), cls
+
+    infos = [(parse_name(Path(p).name), p) for p in paths]
+    found = source_window([(i["h"], i["v"], p) for i, p in infos], grid, read,
+                          (NODATA, QC_NODATA))
+    if found is None:
         return None
+    (lai, scf), src_transform = found
+    if not (scf != QC_NODATA).any():
+        return None
+    transform, width, height = grid
 
     # tolerance=0 projects every pixel exactly, so results don't depend on the block layout
-    src = dict(src_transform=from_origin(X0 + c0 * px, Y0 - r0 * px, px, px), src_crs=SINU,
+    src = dict(src_transform=src_transform, src_crs=SINU,
                dst_transform=transform, dst_crs="EPSG:4326", tolerance=0)
     out_lai = np.full((height, width), NODATA, "float32")
     out_scf = np.full((height, width), QC_NODATA, "uint8")
@@ -373,14 +389,7 @@ def int_list(allowed):
     return parse
 
 
-def build_parser():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
-    p.add_argument("--date", type=dt.date.fromisoformat, required=True, help="YYYY-MM-DD")
-    p.add_argument("--res", type=float, default=0.005, help="output pixel size, degrees")
-    p.add_argument("--sensors", nargs="+", choices=SENSORS, default=list(SENSORS))
-    p.add_argument("--resampling", choices=["auto", "nearest", "average"], default="auto")
+def add_qc_args(p):
     p.add_argument("--scf-qc", type=int_list(range(5)), default=[0, 1],
                    help="0 best, 1 saturated, 2 empirical (geometry), 3 empirical (other)")
     p.add_argument("--cloud", type=int_list(range(4)), default=[0, 1],
@@ -391,6 +400,22 @@ def build_parser():
                    help="remove cloud-shadow pixels (kept by default)")
     for flag in ("cirrus", "snow", "dead-detector"):
         p.add_argument(f"--allow-{flag}", action="store_true")
+
+
+def qc_from_args(a) -> dict:
+    return dict(scf=a.scf_qc, cloud=a.cloud, aerosol=a.aerosol, shadow=not a.drop_shadow,
+                cirrus=a.allow_cirrus, snow=a.allow_snow, dead_detector=a.allow_dead_detector)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
+    p.add_argument("--date", type=dt.date.fromisoformat, required=True, help="YYYY-MM-DD")
+    p.add_argument("--res", type=float, default=0.005, help="output pixel size, degrees")
+    p.add_argument("--sensors", nargs="+", choices=SENSORS, default=list(SENSORS))
+    p.add_argument("--resampling", choices=["auto", "nearest", "average"], default="auto")
+    add_qc_args(p)
     p.add_argument("--cache", type=Path, default=Path("data"))
     p.add_argument("--out", type=Path, default=Path("output"))
     p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2),
@@ -405,8 +430,7 @@ def main(argv=None):
     start, end = period_for(a.date)
     print(f"{a.date} falls in the 8-day period {start} to {end}; "
           f"grid {grid[1]} x {grid[2]} at {a.res} deg")
-    qc_opts = dict(scf=a.scf_qc, cloud=a.cloud, aerosol=a.aerosol, shadow=not a.drop_shadow,
-                   cirrus=a.allow_cirrus, snow=a.allow_snow, dead_detector=a.allow_dead_detector)
+    qc_opts = qc_from_args(a)
     resampling = pick_resampling(a.res, a.resampling)
 
     timings, clock = {}, time.perf_counter()

@@ -52,6 +52,101 @@ averages the sensors that tie.
 
 The period, QC settings and source files are stored in each file's tags.
 
+## Gap filling (prototype)
+
+`gapfill.py` fills missing pixels using past data only, for one tile (h11v05, NOAA-20):
+
+    fill = normal(pixel, period) + alpha * rho^k * recent anomaly
+
+`k` is the number of 8-day periods since the last good observation. The normal is a smoothed
+median by period; `alpha` and `rho` are fitted by biome and season.
+
+```powershell
+conda run -n viirs_lai python gapfill.py download
+conda run -n viirs_lai python gapfill.py stack
+conda run -n viirs_lai python gapfill.py evaluate
+conda run -n viirs_lai python gapfill.py fill --date 2025-07-04
+```
+
+The download is 3.1 GB and the working files add about 2.6 GB, all in `data/`.
+
+Test on 34.5 million good 2025 pixels hidden using real cloud gaps from 2020 and 2022, with
+the normal built from 2018-2024:
+
+| Method | RMSE | Mean abs. error | Bias |
+|---|---|---|---|
+| Last value carried forward | 1.266 | 0.727 | -0.032 |
+| Climatology | 0.951 | 0.525 | +0.059 |
+| Climatology + fading anomaly | 0.939 | 0.517 | +0.072 |
+
+This is one tile and one test year. `fill` writes LAI, method (0 observed, 1 climatology +
+anomaly, 2 climatology only), gap length and expected error, on the native sinusoidal grid.
+To fill and merge many tiles, use the pipeline below.
+
+## Gap-filled composites on a cluster
+
+`pipeline.py` downloads, gap-fills and merges every tile in a bounding box. `slurm/submit.sh`
+runs it on Slurm; for another scheduler, run the same steps from your own job scripts.
+
+| Step | Runs once per | Needs internet |
+|---|---|---|
+| `plan` | run | yes |
+| `download` | tile | yes, with an Earthdata login |
+| `process` (stack and climatology) | tile | no |
+| `fit` | run, after every tile is processed | no |
+| `fill` | tile | no |
+| `merge` | date | no |
+
+### First run
+
+```bash
+git clone https://github.com/chrishain/viirs_lai.git && cd viirs_lai
+conda env create -f environment.yml && conda activate viirs_lai
+python -c "import earthaccess; earthaccess.login(strategy='interactive', persist=True)"
+python -m pytest -n 4 tests
+```
+
+Edit the settings at the top of `slurm/submit.sh`, or pass them in. Start with the Southeast:
+
+```bash
+RUN=$SCRATCH/lai_se BBOX="-92 24 -75 37" DATES="2025-07-04" \
+SBATCH_EXTRA="--account=MYPROJECT" bash slurm/submit.sh
+```
+
+If compute nodes have no internet, add `DOWNLOAD_ON=login`, or use
+`DOWNLOAD_EXTRA="--partition=NAME"` to pick a data-transfer partition. Then try the full box with
+`BBOX="-180 0 0 90"` and a new `RUN` folder.
+
+### Checking and rerunning
+
+```bash
+python pipeline.py status --run $SCRATCH/lai_se
+```
+
+This lists unfinished tiles by index; logs are in `RUN/logs`. If a job fails, Slurm leaves the
+later jobs waiting: cancel them with `scancel`, fix the cause and run `submit.sh` again. Finished
+downloads and processing are skipped. To add a new period, rerun with the new `DATES`; only
+the new files are downloaded and stacked.
+
+### Outputs, in `RUN/composites`
+
+- `*_lai.tif`: observed LAI where available, otherwise filled
+- `*_method.tif`: 0 observed, 1 climatology + anomaly, 2 climatology only, 3 not filled.
+  At coarse resolution this is replaced by `*_pctobs.tif`, the percentage that was observed
+- `*_gap.tif`: 8-day periods since the last observation (the longest, at coarse resolution)
+- `*_sigma.tif`: expected error of filled values
+
+`RUN/fit_report.md` compares errors with and without the anomaly for each latitude band.
+
+### How it differs from the prototype
+
+- The fading is fitted by biome, season and 10-degree latitude band across all tiles, and
+  blended between bands so tile edges don't show.
+- Periods more than 4 periods (`--max-interp`) from any with enough history are left empty, so
+  Arctic winter is not invented.
+- Several satellites can be combined: the best `SCF_QC` class wins and ties are averaged.
+- For a fair near-real-time test, the dates must be later than the climatology years.
+
 ## Speed
 
 Large boxes are processed in blocks, so memory stays modest. Measured on an 8-core i7-9700F

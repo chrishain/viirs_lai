@@ -1,0 +1,609 @@
+"""Download, gap-fill and merge every VIIRS LAI tile in a bounding box.
+
+Built for clusters: each step is a separate command that works on one tile (or one date), so
+a scheduler can run many at once. Steps can be rerun safely; finished work is skipped.
+
+    plan      choose the tiles and save the settings            needs internet
+    download  fetch one tile's files                            needs internet + Earthdata login
+    process   stack one tile, build its climatology             no internet
+    fit       fit the anomaly fading from all tiles together
+    fill      fill one tile for every requested date
+    merge     mosaic and reproject one date to COGs
+    status    list what is unfinished
+    all       run everything in order on one machine
+
+    python pipeline.py plan --run RUN --bbox -180 0 0 90 --sensors noaa20 \\
+        --clim-years 2018 2024 --dates 2025-07-04
+    python pipeline.py download --run RUN --index 0
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import multiprocessing as mp
+import os
+import shutil
+import tempfile
+import time
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+from rasterio.warp import Resampling, reproject
+
+import gapfill as gf
+import viirs_lai as vl
+
+SIZE, PERIODS, MISSING = 2400, gf.PERIODS, gf.MISSING
+ROWS = 120          # tile rows per task
+BANDS = 18          # tile rows (v), each 10 degrees of latitude
+MIN_CELL = 5000     # samples a biome/season needs in a latitude band before it is fitted alone
+MIN_PERIODS = 6     # periods with data a pixel needs; low enough for short Arctic summers
+METHODS = "0 observed, 1 climatology + anomaly, 2 climatology only, 3 vegetated but not filled"
+
+
+# ---------- small helpers ----------
+def default_workers() -> int:
+    """CPUs this job may use, not all CPUs on the node."""
+    if os.environ.get("SLURM_CPUS_PER_TASK"):
+        return int(os.environ["SLURM_CPUS_PER_TASK"])
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+    return max(1, (os.cpu_count() or 2) - 2)
+
+
+def run_jobs(func, jobs, workers):
+    if workers == 1:
+        yield from map(func, jobs)
+        return
+    # 'spawn' is safe on every platform; 'fork' can hang once threads have been used
+    with ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn")) as pool:
+        yield from pool.map(func, jobs)
+
+
+def save(path: Path, write):
+    """Write to a temporary name first, so a killed job never leaves a half-written file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            write(f)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def save_json(path, obj):
+    save(path, lambda f: f.write(json.dumps(obj, indent=1).encode()))
+
+
+def load_json(path, default=None):
+    return json.loads(path.read_text()) if path.exists() else default
+
+
+def compact(indices) -> str:
+    """[0,1,2,5] -> '0-2,5', the form sbatch --array expects."""
+    out = []
+    for i in sorted(indices):
+        if out and i == out[-1][1] + 1:
+            out[-1][1] = i
+        else:
+            out.append([i, i])
+    return ",".join(f"{a}" if a == b else f"{a}-{b}" for a, b in out)
+
+
+# ---------- run folder ----------
+class Run:
+    def __init__(self, folder):
+        self.dir = Path(folder)
+        self.cfg = load_json(self.dir / "config.json")
+        if self.cfg is None:
+            raise SystemExit(f"No config.json in {folder}; run the plan step first")
+        self.tiles = [tuple(t) for t in self.cfg["tiles"]]
+        self.dates = [dt.date.fromisoformat(d) for d in self.cfg["dates"]]
+        first, last = self.cfg["clim_years"]
+        self.clim_years = list(range(first, last + 1))
+        self.years = list(range(first, max([last] + [d.year for d in self.dates]) + 1))
+
+    def raw(self, tile):
+        return self.dir / "raw" / "h{:02d}v{:02d}".format(*tile)
+
+    def tile_dir(self, tile):
+        return self.dir / "tiles" / "h{:02d}v{:02d}".format(*tile)
+
+    def filled(self, tile, date):
+        return self.dir / "filled" / f"{date:%Y%j}" / "h{:02d}v{:02d}.npz".format(*tile)
+
+    @property
+    def stack_key(self):
+        """Settings that change the stacked data; a different key forces a restack."""
+        return json.dumps([self.cfg["qc"], self.cfg["sensors"]], sort_keys=True)
+
+    def files(self, tile):
+        """{day: [file names]} found by the download step, or None."""
+        return load_json(self.tile_dir(tile) / "files.json")
+
+    def stacked(self, tile):
+        rec = load_json(self.tile_dir(tile) / "stacked.json", {})
+        return rec["days"] if rec.get("key") == self.stack_key else {}
+
+    def to_stack(self, tile, files):
+        done = self.stacked(tile)
+        return {d: n for d, n in files.items() if done.get(d) != n}
+
+    def clim_signature(self, files):
+        years = {str(y) for y in self.clim_years}
+        return dict(key=self.stack_key, years=self.cfg["clim_years"],
+                    max_interp=self.cfg["max_interp"],
+                    files={d: n for d, n in files.items() if d[:4] in years})
+
+    def fit_setup(self):
+        """Hold out the last two climatology years to fit on; borrow gaps from earlier ones."""
+        y = self.clim_years
+        return y[:-2], y[-2:], [y[1], y[min(3, len(y) - 3)]]
+
+
+def period_index(date) -> int:
+    return (date - dt.date(date.year, 1, 1)).days // 8
+
+
+# ---------- plan ----------
+def plan(a):
+    if a.clim_years[1] - a.clim_years[0] < 4:
+        raise SystemExit("--clim-years must span at least 5 years")
+    dates = [dt.date.fromisoformat(d) for d in a.dates or []]
+    if a.date_range:
+        start, end = map(dt.date.fromisoformat, a.date_range)
+        while start <= end:
+            dates.append(start)
+            start += dt.timedelta(days=1)
+    dates = sorted({vl.period_for(d)[0] for d in dates})
+    if not dates:
+        raise SystemExit("Give --dates or --date-range")
+    if dates[0].year < a.clim_years[0]:
+        raise SystemExit("Dates to fill can't be earlier than the first climatology year")
+    if dates[0].year <= a.clim_years[1]:
+        print("NOTE: some dates fall inside the climatology years, so the normal for those "
+              "dates includes later data. Fine for retrospective use, not for testing.")
+    grid = vl.make_grid(a.bbox, a.res)
+    tiles = set()
+    # July has every land tile; tiles in polar darkness are absent in winter
+    july = vl.period_for(dt.date(a.clim_years[1], 7, 4))[0]
+    for sensor in a.sensors:
+        for name in vl.search(vl.SENSORS[sensor], a.bbox, july, grid):
+            i = vl.parse_name(name)
+            tiles.add((i["h"], i["v"]))
+    if not tiles:
+        raise SystemExit("No tiles found for that box")
+    a.run.mkdir(parents=True, exist_ok=True)
+    save_json(a.run / "config.json", dict(
+        bbox=a.bbox, res=a.res, resampling=a.resampling, sensors=sorted(a.sensors),
+        clim_years=a.clim_years, dates=[str(d) for d in dates], qc=vl.qc_from_args(a),
+        max_interp=a.max_interp, tiles=sorted(tiles, key=lambda t: (t[1], t[0]))))
+    # read by slurm/submit.sh
+    save(a.run / "counts.txt", lambda f: f.write(f"{len(tiles)} {len(dates)}\n".encode()))
+    print(f"{len(tiles)} tiles, {len(dates)} dates; output grid {grid[1]} x {grid[2]}")
+    print(f"settings saved in {a.run / 'config.json'}")
+
+
+# ---------- download ----------
+def find_files(run, tile):
+    """Search NASA's catalogue for one tile. Returns ({day: [names]}, {name: granule})."""
+    import earthaccess
+    last = max([dt.date(run.clim_years[-1], 12, 31)] + [vl.period_for(d)[1] for d in run.dates])
+    granules = {}
+    for sensor in run.cfg["sensors"]:
+        product = vl.SENSORS[sensor]
+        for g in earthaccess.search_data(
+                short_name=product, version=vl.VERSION,
+                temporal=(f"{run.years[0]}-01-01", last.isoformat()),
+                granule_name="{}.A*.h{:02d}v{:02d}.*".format(product, *tile)):
+            link = next(u for u in g.data_links(access="external") if u.endswith(".h5"))
+            granules[link.rsplit("/", 1)[-1]] = g
+    days = {}
+    for name in vl.newest_per_tile(granules):
+        day = vl.parse_name(name)["day"]
+        if run.years[0] <= int(day[:4]) and dt.datetime.strptime(day, "%Y%j").date() <= last:
+            days.setdefault(day, []).append(name)
+    return days, granules
+
+
+def download(run, tile, a):
+    days, granules = find_files(run, tile)
+    todo = [n for names in run.to_stack(tile, days).values() for n in names]
+    print(f"{sum(map(len, days.values()))} files listed, {len(todo)} still needed")
+    for attempt in range(1, 4):
+        if not todo:
+            break
+        try:
+            vl.fetch({n: granules[n] for n in todo}, run.raw(tile))
+            break
+        except (Exception, SystemExit) as err:  # fetch keeps good files, so a retry is cheap
+            if attempt == 3:
+                raise
+            print(f"attempt {attempt} failed ({err}); retrying in {30 * attempt} s")
+            time.sleep(30 * attempt)
+    save_json(run.tile_dir(tile) / "files.json", days)  # written last: marks the step done
+
+
+# ---------- process ----------
+def _stack_day(job):
+    """One period: QC-mask each sensor, keep the best class, average ties (as in viirs_lai.py)."""
+    day, paths, qc = job
+    best = np.full((SIZE, SIZE), MISSING, "uint8")
+    total, count = np.zeros((SIZE, SIZE), "uint16"), np.zeros((SIZE, SIZE), "uint8")
+    for path in paths:
+        t = vl.read_tile(path)
+        if abs(t["scale"] - gf.SCALE) > 1e-6 or t["lai"].shape != best.shape:
+            raise ValueError(f"{path}: unexpected scale or size")
+        ok = vl.qc_mask(t["qc"], t["extra"], **qc) & (t["lai"] <= vl.LAI_MAX_DN)
+        cls = np.where(ok, t["qc"] & 0b111, MISSING)
+        better, tie = cls < best, (cls == best) & ok
+        total = np.where(better, t["lai"], total + np.where(tie, t["lai"], 0)).astype("uint16")
+        count = np.where(better, 1, count + tie).astype("uint8")
+        best = np.minimum(best, cls).astype("uint8")
+    mean = np.rint(total / np.maximum(count, 1))
+    return day, np.where(count > 0, mean, MISSING).astype("uint8")
+
+
+def load_strip(folder, years, row):
+    """(years, 46, pixels) for a strip of rows; years without a file are all missing."""
+    out = np.full((len(years), PERIODS, ROWS * SIZE), MISSING, "uint8")
+    for i, y in enumerate(years):
+        path = folder / f"lai_{y}.npy"
+        if path.exists():
+            out[i] = np.load(path, mmap_mode="r")[:, row:row + ROWS].reshape(PERIODS, -1)
+    return out
+
+
+def load_biome(folder, row):
+    biome = np.load(folder / "biome.npy", mmap_mode="r")[row:row + ROWS].ravel().astype(int)
+    return biome, np.isin(biome, list(gf.BIOMES))
+
+
+def _climate_strip(job):
+    folder, row, clim_years, (early, fit_years, donors), max_interp = job
+    biome, keep = load_biome(folder, row)
+    lai = load_strip(folder, clim_years, row)[:, :, keep]
+    full = np.full((PERIODS, keep.size), np.nan, "float16")
+    if not keep.any():
+        return row, full, gf.fit_sums(lai, biome[keep], None, clim_years, fit_years, donors)
+    opts = dict(min_periods=MIN_PERIODS, max_interp=max_interp)
+    full[:, keep] = gf.climatology(lai, **opts)
+    early_clim = gf.climatology(lai[:len(early)], **opts)
+    return row, full, gf.fit_sums(lai, biome[keep], early_clim, clim_years, fit_years, donors)
+
+
+def process(run, tile, a):
+    folder, files = run.tile_dir(tile), run.files(tile)
+    if files is None:
+        raise SystemExit("files.json is missing; run the download step for this tile")
+    if not files:
+        raise SystemExit("NASA lists no files for this tile")
+    todo = run.to_stack(tile, files)
+    paths = {d: [run.raw(tile) / n for n in names] for d, names in todo.items()}
+    absent = [p.name for ps in paths.values() for p in ps if not p.exists()]
+    if absent:
+        raise SystemExit(f"{len(absent)} files not downloaded, e.g. {absent[0]}")
+
+    if not (folder / "biome.npy").exists() and todo:
+        # land cover from the most recent mid-year file: the most complete coverage
+        day = max(todo, key=lambda d: (-abs(int(d[4:]) - 185), d))
+        qc = vl.read_tile(paths[day][0])["qc"]
+        biome = np.where(qc == vl.QC_NODATA, 0, qc >> 4).astype("uint8")
+        save(folder / "biome.npy", lambda f: np.save(f, biome))
+
+    done = run.stacked(tile)
+    if not done:  # settings changed, or a first run: don't mix with older stacks
+        for old in folder.glob("lai_*.npy"):
+            old.unlink()
+    for year in sorted({d[:4] for d in todo}):
+        path = folder / f"lai_{year}.npy"
+        lai = np.load(path) if path.exists() else np.full((PERIODS, SIZE, SIZE), MISSING, "uint8")
+        days = [d for d in todo if d[:4] == year]
+        for day, data in run_jobs(_stack_day, [(d, paths[d], run.cfg["qc"]) for d in days],
+                                  a.workers):
+            lai[(int(day[4:]) - 1) // 8] = data
+        save(path, lambda f: np.save(f, lai))
+        done.update({d: todo[d] for d in days})
+        save_json(folder / "stacked.json", dict(key=run.stack_key, days=done))
+        print(f"stacked {len(days)} periods of {year}", flush=True)
+
+    signature = run.clim_signature(files)
+    if load_json(folder / "clim.json") != signature:
+        clim, sums = np.empty((PERIODS, SIZE, SIZE), "float16"), 0
+        jobs = [(folder, r, run.clim_years, run.fit_setup(), run.cfg["max_interp"])
+                for r in range(0, SIZE, ROWS)]
+        for row, part, s in run_jobs(_climate_strip, jobs, a.workers):
+            clim[:, row:row + ROWS] = part.reshape(PERIODS, -1, SIZE)
+            sums = sums + s
+        save(folder / "clim.npy", lambda f: np.save(f, clim))
+        save(folder / "sums.npy", lambda f: np.save(f, sums))
+        save_json(folder / "clim.json", signature)  # written last: marks the step done
+        print("climatology done")
+    if a.delete_raw:
+        shutil.rmtree(run.raw(tile), ignore_errors=True)
+
+
+def processed(run, tile) -> bool:
+    files = run.files(tile)
+    return bool(files) and not run.to_stack(tile, files) and \
+        load_json(run.tile_dir(tile) / "clim.json") == run.clim_signature(files)
+
+
+# ---------- fit ----------
+def fit(run, a):
+    ready = [t for t in run.tiles if processed(run, t)]
+    if len(ready) < len(run.tiles):
+        missing = compact(i for i, t in enumerate(run.tiles) if t not in ready)
+        if not a.allow_missing or not ready:
+            raise SystemExit(f"Tiles not processed yet: {missing}")
+        print(f"WARNING: fitting without tiles {missing}")
+    bands = {}
+    for t in ready:
+        bands[t[1]] = bands.get(t[1], 0) + np.load(run.tile_dir(t) / "sums.npy")
+    pooled_sums = sum(bands.values())
+    pooled = gf.fit(pooled_sums)
+    lam, li = pooled["lam"], gf.LAMBDAS.index(pooled["lam"])
+    out = {k: np.empty((BANDS,) + pooled[k].shape) for k in ("alpha", "rho", "sigma")}
+    fitted = {}
+    for v, sums in bands.items():
+        par = gf.fit(sums, lam)
+        # too little data in this band: use the fit from all latitudes
+        few = sums[0][li][..., 1:].sum(axis=-1) < MIN_CELL
+        for k in out:
+            fitted.setdefault(v, {})[k] = np.where(
+                few if k != "sigma" else few[..., None], pooled[k], par[k])
+    for v in range(BANDS):  # bands without tiles copy the nearest, for blending at the edges
+        near = min(fitted, key=lambda x: abs(x - v))
+        for k in out:
+            out[k][v] = fitted[near][k]
+    save(run.dir / "params.npz", lambda f: np.savez(f, lam=lam, **out))
+
+    lines = ["# Error on good pixels hidden with real cloud gaps", "",
+             f"Held-out years {run.fit_setup()[1]}; anomaly memory (lambda) {lam}.", "",
+             "| Latitude | Hidden pixels | Climatology RMSE | Climatology + anomaly RMSE |",
+             "|---|---|---|---|"]
+    for v in sorted(bands):
+        n, cross, square, target = bands[v][:, li]
+        k = np.arange(n.shape[-1])
+        f = out["alpha"][v][..., None] * out["rho"][v][..., None] ** k
+        total = n[..., 1:].sum()
+        if total:
+            sse = (target - 2 * f * cross + f ** 2 * square)[..., 1:].sum()
+            lines.append(f"| {80 - 10 * v} to {90 - 10 * v} | {int(total):,} | "
+                         f"{math.sqrt(target[..., 1:].sum() / total):.3f} | "
+                         f"{math.sqrt(sse / total):.3f} |")
+    save(run.dir / "fit_report.md", lambda f: f.write(("\n".join(lines) + "\n").encode()))
+    print("\n".join(lines))
+
+
+# ---------- fill ----------
+def predict(normal, recent, gap, biome, season, par, lat_pos):
+    """gapfill.predict, blended linearly between latitude-band centres to avoid steps."""
+    low = np.floor(lat_pos).astype(int)
+    w = lat_pos - low
+    fill, sigma = 0, 0
+    for band, weight in ((low, 1 - w), (low + 1, w)):
+        for b in np.unique(band):
+            c = min(max(b, 0), BANDS - 1)
+            f, s = gf.predict(normal, recent, gap, biome, season,
+                              {k: par[k][c] for k in ("alpha", "rho", "sigma")})
+            share = np.where(band == b, weight, 0)
+            fill, sigma = fill + share * f, sigma + share * s
+    return fill, sigma
+
+
+def _fill_strip(job):
+    folder, v, row, year, periods, par = job
+    biome, keep = load_biome(folder, row)
+    obs = load_strip(folder, [year - 1, year], row).reshape(2 * PERIODS, -1)
+    clim = np.load(folder / "clim.npy", mmap_mode="r")[:, row:row + ROWS]
+    clim = clim.reshape(PERIODS, -1)[:, keep].astype("float32")
+    rows = np.repeat(np.arange(row, row + ROWS), SIZE)[keep]
+    lat_pos = v + (rows + 0.5) / SIZE - 0.5  # 0 at the centre of band 0, 1 at band 1, ...
+    n = keep.size
+    out = {}
+    for t, recent, gap, _ in gf.walk(obs[:PERIODS + max(periods) + 1, keep], clim, (par["lam"],)):
+        p = t - PERIODS
+        if p not in periods:
+            continue
+        now = obs[t]
+        seen = now != MISSING
+        lai, sigma = np.full(n, -1, "int16"), np.full(n, -1, "int16")
+        method, gaps = np.full(n, 255, "uint8"), np.full(n, 255, "uint8")
+        if keep.any():
+            fill, err = predict(clim[p], recent[0], gap, biome[keep], gf.SEASON[p], par, lat_pos)
+            ok = np.isfinite(fill)
+            lai[keep] = np.where(ok, np.rint(np.nan_to_num(fill) * 100), -1)
+            sigma[keep] = np.where(ok, np.rint(err * 100), -1)
+            method[keep] = np.where(ok, np.where(gap > 0, 1, 2), 3)
+            gaps[keep] = np.where(ok & (gap > 0), gap, 255)
+        lai[seen], sigma[seen], method[seen], gaps[seen] = now[seen].astype("int16") * 10, -1, 0, 0
+        out[p] = [x.reshape(-1, SIZE) for x in (lai, method, gaps, sigma)]
+    return out
+
+
+def fill(run, tile, a):
+    if not (run.dir / "params.npz").exists():
+        raise SystemExit("params.npz is missing; run the fit step")
+    if not processed(run, tile):
+        raise SystemExit("This tile is not fully processed; run download and process again")
+    with np.load(run.dir / "params.npz") as z:
+        par = {k: z[k] if z[k].ndim else float(z[k]) for k in z.files}
+    folder, files = run.tile_dir(tile), run.files(tile)
+    for year in sorted({d.year for d in run.dates}):
+        dates = {period_index(d): d for d in run.dates if d.year == year}
+        for d in dates.values():
+            if f"{d:%Y%j}" not in files:
+                print(f"NOTE: no file for {d}; the whole tile is filled from past data")
+        jobs = [(folder, tile[1], r, year, sorted(dates), par) for r in range(0, SIZE, ROWS)]
+        parts = list(run_jobs(_fill_strip, jobs, a.workers))
+        for p, d in dates.items():
+            layers = [np.concatenate([x[p][i] for x in parts]) for i in range(4)]
+            save(run.filled(tile, d), lambda f: np.savez_compressed(
+                f, **dict(zip(("lai", "method", "gap", "sigma"), layers))))
+            land = layers[1] != 255
+            print(f"{d}: " + (f"{(layers[1][land] == 0).mean():.1%} observed, "
+                              f"{np.isin(layers[1][land], (1, 2)).mean():.1%} filled"
+                              if land.any() else "no vegetation"), flush=True)
+
+
+# ---------- merge ----------
+@lru_cache(maxsize=32)
+def _filled_layers(path):
+    with np.load(path) as z:
+        lai, sigma = (np.where(z[k] >= 0, z[k] / np.float32(100), np.float32(vl.NODATA))
+                      .astype("float32") for k in ("lai", "sigma"))
+        return lai, z["method"], z["gap"], sigma
+
+
+def merge(run, date, a):
+    have = [t for t in run.tiles if run.filled(t, date).exists()]
+    if len(have) < len(run.tiles):
+        missing = compact(i for i, t in enumerate(run.tiles) if t not in have)
+        if not a.allow_missing or not have:
+            raise SystemExit(f"{date}: tiles not filled yet: {missing}")
+        print(f"WARNING: merging without tiles {missing}")
+    grid = vl.make_grid(run.cfg["bbox"], run.cfg["res"])
+    how = vl.pick_resampling(run.cfg["res"], run.cfg["resampling"])
+    coarse = how != Resampling.nearest
+    tiles = [(*t, str(run.filled(t, date))) for t in have]
+    specs = [("lai", "float32", vl.NODATA, how, "Gap-filled leaf area index (m2/m2)")]
+    if coarse:  # method codes can't be averaged
+        specs += [("pctobs", "float32", vl.NODATA, how, "Percent of filled or observed area that was observed"),
+                  ("gap", "uint8", 255, Resampling.max, "Longest gap, in 8-day periods")]
+    else:
+        specs += [("method", "uint8", 255, how, METHODS),
+                  ("gap", "uint8", 255, how, "8-day periods since the last observation")]
+    specs.append(("sigma", "float32", vl.NODATA, how, "Expected error of filled values (LAI)"))
+
+    def work(item):
+        window, sub = item
+        found = vl.source_window(tiles, sub, _filled_layers, (vl.NODATA, 255, 255, vl.NODATA))
+        if found is None or not (found[0][1] != 255).any():
+            return window, None
+        layers, src_transform = found
+        if coarse:
+            m = layers[1]
+            layers[1] = np.where(m <= 2, np.where(m == 0, 100, 0), vl.NODATA).astype("float32")
+        out = []
+        for data, (_, dtype, nodata, method, _) in zip(layers, specs):
+            dst = np.full((sub[2], sub[1]), nodata, dtype)
+            reproject(data, dst, src_transform=src_transform, src_crs=vl.SINU, src_nodata=nodata,
+                      dst_transform=sub[0], dst_crs="EPSG:4326", dst_nodata=nodata,
+                      resampling=method, tolerance=0)
+            out.append(dst)
+        return window, out
+
+    folder = run.dir / "composites"
+    folder.mkdir(parents=True, exist_ok=True)
+    start, end = vl.period_for(date)
+    tags = dict(PERIOD_START=str(start), PERIOD_END=str(end), GAP_FILLED="yes",
+                SENSORS=",".join(run.cfg["sensors"]), QC_OPTIONS=str(run.cfg["qc"]),
+                CLIMATOLOGY_YEARS="{}-{}".format(*run.cfg["clim_years"]), RESAMPLING=how.name,
+                TILES=",".join("h{:02d}v{:02d}".format(*t) for t in have))
+    with tempfile.TemporaryDirectory(dir=run.dir, prefix="merge_") as tmp:
+        names = [Path(tmp) / f"{s[0]}.tif" for s in specs]
+        outs = [vl.open_work_file(n, grid, dtype, nodata, tags, desc)
+                for n, (_, dtype, nodata, _, desc) in zip(names, specs)]
+        try:
+            with ThreadPoolExecutor(a.workers) as pool:
+                for window, data in vl.in_order(pool, work, vl.blocks(grid), 2 * a.workers):
+                    for dst, x in zip(outs, data or []):
+                        dst.write(x, 1, window=window)
+        finally:
+            for dst in outs:
+                dst.close()
+        for n, (name, dtype, *_) in zip(names, specs):
+            path = folder / f"viirs_lai_filled_{start:%Y%m%d}_{name}.tif"
+            cog = Path(tmp) / f"cog_{name}.tif"
+            vl.to_cog(n, cog, dtype)
+            os.replace(cog, path)
+            print("wrote", path)
+
+
+# ---------- status and command line ----------
+def status(run):
+    n = len(run.tiles)
+    left = {
+        "download": [i for i, t in enumerate(run.tiles)
+                     if run.files(t) is None],
+        "process": [i for i, t in enumerate(run.tiles) if not processed(run, t)],
+        "fill": [i for i, t in enumerate(run.tiles)
+                 if not all(run.filled(t, d).exists() for d in run.dates)],
+        "merge": [i for i, d in enumerate(run.dates) if not (
+            run.dir / "composites" / f"viirs_lai_filled_{d:%Y%m%d}_sigma.tif").exists()]}
+    for step, items in left.items():
+        total = len(run.dates) if step == "merge" else n
+        print(f"{step:9s} {total - len(items)}/{total} done"
+              + (f"; unfinished: {compact(items)}" if items else ""))
+        if step == "process":
+            print("fit       " + ("done" if (run.dir / "params.npz").exists() else "not done"))
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="step", required=True)
+    for step in ("plan", "download", "process", "fit", "fill", "merge", "status", "all"):
+        s = sub.add_parser(step)
+        s.add_argument("--run", type=Path, required=True, help="folder for this run")
+        if step == "plan":
+            s.add_argument("--bbox", nargs=4, type=float, required=True,
+                           metavar=("W", "S", "E", "N"))
+            s.add_argument("--res", type=float, default=0.005)
+            s.add_argument("--resampling", choices=["auto", "nearest", "average"], default="auto")
+            s.add_argument("--sensors", nargs="+", choices=vl.SENSORS, default=["noaa20"])
+            s.add_argument("--clim-years", nargs=2, type=int, required=True,
+                           metavar=("FIRST", "LAST"))
+            s.add_argument("--dates", nargs="+", metavar="YYYY-MM-DD")
+            s.add_argument("--date-range", nargs=2, metavar=("START", "END"))
+            s.add_argument("--max-interp", type=int, default=4,
+                           help="don't fill periods further than this many periods from any "
+                                "with enough history (keeps Arctic winter empty)")
+            vl.add_qc_args(s)
+            continue
+        if step in ("download", "process", "fill", "merge"):
+            s.add_argument("--index", type=int, required=True,
+                           help="position in the tile list (merge: in the date list)")
+        s.add_argument("--workers", type=int, default=default_workers())
+        s.add_argument("--delete-raw", action="store_true",
+                       help="process: delete this tile's downloads once stacked")
+        s.add_argument("--allow-missing", action="store_true",
+                       help="fit, merge: carry on without unfinished tiles")
+    return p
+
+
+def main(argv=None):
+    a = build_parser().parse_args(argv)
+    if a.step == "plan":
+        return plan(a)
+    run = Run(a.run)
+    if a.step == "status":
+        return status(run)
+    if a.step == "fit":
+        return fit(run, a)
+    if a.step == "all":
+        for step in (download, process):
+            for tile in run.tiles:
+                step(run, tile, a)
+        fit(run, a)
+        for tile in run.tiles:
+            fill(run, tile, a)
+        for date in run.dates:
+            merge(run, date, a)
+        return None
+    items = run.dates if a.step == "merge" else run.tiles
+    if not 0 <= a.index < len(items):
+        raise SystemExit(f"--index must be 0 to {len(items) - 1}")
+    item = items[a.index]
+    print(f"{a.step} {item if a.step == 'merge' else 'h{:02d}v{:02d}'.format(*item)}", flush=True)
+    return dict(download=download, process=process, fill=fill, merge=merge)[a.step](run, item, a)
+
+
+if __name__ == "__main__":
+    main()

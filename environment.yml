@@ -1,0 +1,13 @@
+name: viirs_lai
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - earthaccess
+  - rasterio
+  - h5py
+  - numpy
+  - matplotlib-base
+  - rio-cogeo
+  - pytest
+  - pytest-xdist
