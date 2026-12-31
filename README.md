@@ -132,7 +132,8 @@ To fill and merge many tiles, use the pipeline below.
 ## Gap-filled composites on a cluster
 
 `pipeline.py` downloads, gap-fills and merges every tile in a bounding box. `slurm/submit.sh`
-runs it on Slurm; for another scheduler, run the same steps from your own job scripts.
+runs it on Slurm; for another scheduler, run the same steps from your own job scripts. For one
+large machine without a scheduler, see [below](#on-one-large-machine-without-slurm).
 
 | Step | Runs once per | Needs internet |
 |---|---|---|
@@ -162,6 +163,38 @@ SBATCH_EXTRA="--account=MYPROJECT" bash slurm/submit.sh
 If compute nodes have no internet, add `DOWNLOAD_ON=login`, or use
 `DOWNLOAD_EXTRA="--partition=NAME"` to pick a data-transfer partition. Then try the full box with
 `BBOX="-180 0 0 90"` and a new `RUN` folder.
+
+### On one large machine, without Slurm
+
+Set up as above, then use `run_local.py` instead of `submit.sh`:
+
+```bash
+python run_local.py --run /scratch/lai_se --bbox -92 24 -75 37 --sensors noaa20 \
+    --clim-years 2018 2024 --dates 2025-07-04
+```
+
+It accepts every `plan` option, such as `--two-sided` and `--date-range`. Add
+`--dry-run` to see how it would share the machine: this only plans the run.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--cores` | all but 4 | cores to use |
+| `--mem-gb` | 80% of free memory | memory to stay within, by estimate |
+| `--downloads` | 4 | tiles downloaded at once |
+| `--keep-raw` | off | keep downloaded files after each tile is processed |
+| `--no-download` | off | use only files already downloaded |
+
+Each tile is processed as soon as its download finishes. A worker needs about 1.4 GB, so 60
+cores need about 100 GB; with less memory, fewer tiles run at once.
+
+For long runs, use `tmux`, or `nohup` so it survives logging out:
+
+```bash
+nohup python run_local.py --run /scratch/lai_se > lai_se.log 2>&1 &
+```
+
+With only `--run`, it carries on with a run that is already planned. After a failure or Ctrl-C,
+run it again: finished work is skipped, and only what changed is filled or merged again.
 
 ### Checking and rerunning
 
