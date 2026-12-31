@@ -123,12 +123,14 @@ def test_geolocation(tmp_path):
 
 def test_combine():
     n, q = vl.NODATA, vl.QC_NODATA
-    a = (np.array([[1, 2, n, n]], "float32"), np.array([[0, 0, q, q]], "uint8"))
-    b = (np.array([[3, 9, 5, n]], "float32"), np.array([[0, 1, 1, q]], "uint8"))
-    lai, count, scf = vl.combine([a, b])
-    assert lai.tolist() == [[2, 2, 5, n]]
-    assert count.tolist() == [[2, 1, 1, 0]]
-    assert scf.tolist() == [[0, 0, 1, q]]
+    # both best; best + saturated (averaged); one sensor; saturated + backup; two backups; none
+    a = (np.array([[1, 2, n, 6, 3, n]], "float32"), np.array([[0, 0, q, 1, 3, q]], "uint8"))
+    b = (np.array([[3, 6, 5, 2, 1, n]], "float32"), np.array([[0, 1, 1, 2, 2, q]], "uint8"))
+    for layers in ([a, b], [b, a]):
+        lai, count, scf = vl.combine(layers)
+        assert lai.tolist() == [[2, 4, 5, 6, 1, n]]
+        assert count.tolist() == [[2, 2, 1, 1, 1, 0]]
+        assert scf.tolist() == [[0, 1, 1, 1, 2, q]]
 
 
 def test_cog(tmp_path):

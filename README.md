@@ -42,8 +42,10 @@ Cloud-shadow pixels are kept because the flag is so common: in the Southeast tes
 3-10 July 2024) it marked 42% of the pixels with an LAI value. Dropping them cut coverage of
 those pixels from 71% to 37% and raised mean LAI from 3.03 to 3.15.
 
-Where several sensors have data, each pixel uses the best `SCF_QC` class available and
-averages the sensors that tie.
+Where several sensors have data, each pixel averages all main-algorithm values (`SCF_QC` 0 and 1).
+Backup values (2 and 3) are used only if you allow them and there is nothing better. Versions
+before this rule preferred class 0 over 1 (saturated), which made combined LAI read low in dense
+vegetation. Pipeline runs with several sensors restack themselves when rerun.
 
 ## Outputs
 
@@ -51,7 +53,7 @@ File names start with `viirs_lai` or `modis_lai`.
 
 - `*_lai.tif`: leaf area index, float32, nodata -9999
 - `*_count.tif`: number of sensors used in each pixel (0 = none)
-- `*_scfqc.tif`: `SCF_QC` class of the values used, nodata 255
+- `*_scfqc.tif`: worst `SCF_QC` class among the values used, nodata 255
 
 The period, QC settings and source files are stored in each file's tags.
 
@@ -72,10 +74,17 @@ SBATCH_EXTRA="--account=MYPROJECT" bash slurm/submit.sh
   VIIRS: 0 clear, 1 probably clear, 2 probably cloudy, 3 cloudy.
 - **Terra stopped collecting data on 1 December 2026**, and Aqua is due to end too. Use MODIS for
   the long record and VIIRS for ongoing near-real-time work.
-- **Late MODIS years read low.** On matched h11v05 forest pixels in June-August, MODIS was 0.3-0.4
-  LAI below NOAA-20 in 2018-2022, 0.6 in 2023, 0.8 in 2024 and 1.2 in 2025. Orbit drift is the
-  likely cause, not a proven one. Avoid 2023 onwards for trends, and prefer `--clim-years`
-  ending in 2022: the last two climatology years are also used to fit the fill.
+- **MODIS reads low from 2023.** Differences from NOAA-20 on matched h11v05 broadleaf forest
+  pixels, June-August:
+
+  | | 2018-2022 | 2023 | 2024 | 2025 |
+  |---|---|---|---|---|
+  | Terra | -0.13 to -0.02 | -0.38 | -0.47 | -0.69 |
+  | Aqua | -0.27 to -0.19 | -0.40 | -0.65 | -1.08 |
+
+  Suomi NPP stayed within 0.12 of NOAA-20. Orbit drift is the likely cause, not a proven one.
+  Use VIIRS from 2023, and end MODIS `--clim-years` in 2022: the last two climatology years are
+  also used to fit the fill. This is one tile; other regions may differ.
 - **MODIS and VIIRS can't be mixed in one run**, because offsets between them aren't corrected.
 - **Land cover** comes from MCD12Q1, using the newest map within the climatology years.
 - **Size.** For 2003-2024 plus half of 2025, tile h11v05 has 2,068 files (16.5 GB).
@@ -86,7 +95,7 @@ Southeast test, 3-10 July 2024, 0.005 degrees, default QC. Differences use pixel
 |---|---|---|---|
 | Terra | 27.6% | 2.85 | -0.19 |
 | Aqua | 23.2% | 2.96 | -0.14 |
-| Terra + Aqua | 34.8% | 2.84 | -0.26 |
+| Terra + Aqua | 34.8% | 2.92 | -0.18 |
 | VIIRS Suomi NPP | 31.5% | 3.03 | |
 
 ## Gap filling (prototype)
@@ -197,11 +206,11 @@ Terra + Aqua, tile h11v05, 2000-2025, 14.5 million hidden values from 120,000 pi
 
 | Method | RMSE | Mean abs. error | Bias |
 |---|---|---|---|
-| Last value | 1.166 | 0.621 | -0.056 |
-| Linear interpolation | 1.002 | 0.533 | -0.011 |
-| Climatology | 0.870 | 0.450 | +0.066 |
-| Past only | 0.854 | 0.443 | +0.062 |
-| Two-sided | 0.842 | 0.439 | +0.050 |
+| Last value | 1.063 | 0.578 | -0.057 |
+| Linear interpolation | 0.900 | 0.486 | -0.009 |
+| Climatology | 0.779 | 0.415 | +0.037 |
+| Past only | 0.765 | 0.405 | +0.040 |
+| Two-sided | 0.754 | 0.399 | +0.036 |
 
 Two-sided had the lowest RMSE in all 26 years, but the gain over past-only is small. This is one
 tile. Climatology, past-only and two-sided all use other years on both sides of the test year, so
@@ -213,7 +222,8 @@ near-real-time errors will be somewhat larger.
   blended between bands so tile edges don't show.
 - Periods more than 4 periods (`--max-interp`) from any with enough history are left empty, so
   Arctic winter is not invented.
-- Several satellites of the same family can be combined: the best `SCF_QC` class wins and ties are averaged.
+- Several satellites of the same family can be combined: their
+  main-algorithm values are averaged.
 - For a fair near-real-time test, the dates must be later than the climatology years.
 
 ## Speed

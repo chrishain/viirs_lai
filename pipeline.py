@@ -135,7 +135,10 @@ class Run:
     @property
     def stack_key(self):
         """Settings that change the stacked data; a different key forces a restack."""
-        return json.dumps([self.cfg["qc"], self.cfg["sensors"]], sort_keys=True)
+        key = [self.cfg["qc"], self.cfg["sensors"]]
+        if len(self.cfg["sensors"]) > 1:  # an earlier merging rule read low in dense vegetation
+            key.append("main algorithm averaged")
+        return json.dumps(key, sort_keys=True)
 
     def files(self, tile):
         """{day: [file names]} found by the download step, or None."""
@@ -295,7 +298,7 @@ def download(run, tile, a):
 
 # ---------- process ----------
 def _stack_day(job):
-    """One period: QC-mask each sensor, keep the best class, average ties (as in viirs_lai.py)."""
+    """One period: QC-mask each sensor, then merge them as viirs_lai.combine does."""
     day, paths, qc = job
     best = np.full((SIZE, SIZE), MISSING, "uint8")
     total, count = np.zeros((SIZE, SIZE), "uint16"), np.zeros((SIZE, SIZE), "uint8")
@@ -304,7 +307,7 @@ def _stack_day(job):
         if abs(t["scale"] - gf.SCALE) > 1e-6 or t["lai"].shape != best.shape:
             raise ValueError(f"{path}: unexpected scale or size")
         ok = vl.qc_mask(t["qc"], t["extra"], **qc) & (t["lai"] <= vl.LAI_MAX_DN)
-        cls = np.where(ok, t["qc"] & 0b111, MISSING)
+        cls = np.where(ok, vl.merge_rank(t["qc"] & 0b111), MISSING)
         better, tie = cls < best, (cls == best) & ok
         total = np.where(better, t["lai"], total + np.where(tie, t["lai"], 0)).astype("uint16")
         count = np.where(better, 1, count + tie).astype("uint8")

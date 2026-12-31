@@ -326,18 +326,29 @@ def sensor_mosaic(paths, grid, qc_opts, resampling):
     return out_lai, out_scf
 
 
+def merge_rank(scf):
+    """Rank used when sensors are merged: lowest wins, equal ranks are averaged.
+
+    Main-algorithm classes 0 and 1 (saturated) rank equally. Saturated values are the high
+    ones, so preferring class 0 would pull dense vegetation low.
+    """
+    return np.where(scf == 1, 0, scf).astype("uint8")
+
+
 def combine(layers):
-    """Per pixel keep the lowest (best) SCF class; average sensors that tie."""
-    best = np.minimum.reduce([s for _, s in layers])
+    """Average the sensors with the best rank in each pixel; report their worst SCF class."""
+    best = np.minimum.reduce([merge_rank(s) for _, s in layers])
     total = np.zeros(best.shape, "float32")
     count = np.zeros(best.shape, "uint8")
+    used = np.zeros(best.shape, "uint8")
     for lai, scf in layers:
-        use = (scf == best) & (scf != QC_NODATA)
+        use = (merge_rank(scf) == best) & (scf != QC_NODATA)
         total[use] += lai[use]
         count += use
+        used[use] = np.maximum(used[use], scf[use])
     lai = np.full(best.shape, NODATA, "float32")
     np.divide(total, count, out=lai, where=count > 0)
-    return lai, count, best
+    return lai, count, np.where(count > 0, used, QC_NODATA).astype("uint8")
 
 
 # ---------- output ----------

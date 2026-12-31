@@ -158,15 +158,26 @@ def test_unfinished_tiles_stop_fit_and_merge(make_run):
         pl.main(["merge", "--run", str(run.dir), "--index", "0"])
 
 
-def test_sensors_combine_best_class_then_average(tmp_path, monkeypatch):
+def test_sensors_average_main_algorithm_before_backup(tmp_path, monkeypatch):
     monkeypatch.setattr(pl, "SIZE", 2)
     a, b = tmp_path / "a.h5", tmp_path / "b.h5"
     write_file(a, np.array([[20, 255], [40, 255]]))
     write_file(b, np.array([[30, 50], [255, 255]]))
     assert pl._stack_day(("d", [a, b], QC))[1].tolist() == [[25, 50], [40, 255]]
-    write_file(b, np.array([[30, 50], [255, 255]]), scf=1)  # worse class: used only alone
+    write_file(b, np.array([[30, 50], [255, 255]]), scf=1)  # saturated: counts equally
     for order in ([a, b], [b, a]):
-        assert pl._stack_day(("d", order, QC))[1].tolist() == [[20, 50], [40, 255]]
+        assert pl._stack_day(("d", order, QC))[1].tolist() == [[25, 50], [40, 255]]
+    write_file(b, np.array([[30, 50], [255, 255]]), scf=2)  # backup: used only alone
+    for order in ([a, b], [b, a]):
+        assert pl._stack_day(("d", order, dict(QC, scf=[0, 1, 2])))[1].tolist() == [[20, 50], [40, 255]]
+
+
+def test_only_multi_sensor_runs_are_restacked(make_run):
+    run = make_run(tiles=TILES[:1])
+    run.cfg["sensors"] = ["noaa20"]
+    assert "averaged" not in run.stack_key
+    run.cfg["sensors"] = ["snpp", "noaa20"]
+    assert "averaged" in run.stack_key
 
 
 def test_polar_winter_is_not_filled():
