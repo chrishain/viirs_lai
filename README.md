@@ -84,7 +84,8 @@ SBATCH_EXTRA="--account=MYPROJECT" bash slurm/submit.sh
 
   Suomi NPP stayed within 0.12 of NOAA-20. Orbit drift is the likely cause, not a proven one.
   Use VIIRS from 2023, and end MODIS `--clim-years` in 2022: the last two climatology years are
-  also used to fit the fill. This is one tile; other regions may differ.
+  also used to fit the fill. Five other tiles show the same drift, some of them weaker: see
+  [Harmonizing MODIS and VIIRS](#harmonizing-modis-and-viirs-tests-only).
 - **MODIS and VIIRS can't be mixed in one run**, because offsets between them aren't corrected.
 - **Land cover** comes from MCD12Q1, using the newest map within the climatology years.
 - **Size.** For 2003-2024 plus half of 2025, tile h11v05 has 2,068 files (16.5 GB).
@@ -279,6 +280,49 @@ near-real-time errors will be somewhat larger.
 - Several satellites of the same family can be combined: their
   main-algorithm values are averaged.
 - For a fair near-real-time test, the dates must be later than the climatology years.
+
+## Harmonizing MODIS and VIIRS (tests only)
+
+Two scripts test how to join MODIS to VIIRS, using Suomi NPP as the reference. The pipeline does
+not apply any adjustment yet.
+
+```bash
+python compare_sensors.py extract --out DIR --source terra=RAW1 --source aqua=RAW1 \
+    --source snpp=RAW2 --source noaa20=RAW3
+python compare_sensors.py report --out DIR --biome RUN/tiles/h11v05/biome.npy
+python harmonize_test.py --data DIR --biome RUN/tiles/h11v05/biome.npy
+```
+
+`RAW` folders are a run's `raw/hXXvYY`; the biome file comes from a MODIS run. Results are in
+`DIR/comparison.md` and `DIR/harmonize_test.md`.
+
+**When MODIS drifts.** Suomi NPP minus MODIS in June-August, all vegetation, as the change from its
+2012-2022 mean. No year up to 2022 differs from that mean by more than 0.12:
+
+| Tile | Terra 2023 | 2024 | 2025 | Aqua 2023 | 2024 | 2025 |
+|---|---|---|---|---|---|---|
+| h11v05 Southeast | +0.08 | +0.14 | +0.28 | +0.07 | +0.17 | +0.43 |
+| h12v04 Northeast | +0.01 | +0.12 | +0.43 | +0.03 | +0.16 | +0.42 |
+| h11v04 Midwest | -0.06 | +0.01 | +0.13 | +0.00 | +0.06 | +0.18 |
+| h09v05 Southwest | +0.00 | +0.01 | +0.05 | +0.00 | +0.01 | +0.07 |
+| h12v03 eastern Canada | -0.01 | +0.02 | +0.13 | +0.02 | +0.01 | +0.16 |
+| h11v08 northern Amazon | +0.08 | +0.13 | +0.30 | +0.08 | +0.28 | +0.34 |
+
+**Which adjustment works.** Each method is fitted by biome and season and scored on years left out
+of the fit. The first columns count biome-season groups whose bias is still over 0.1 LAI:
+
+| Method | MODIS, 5 northern tiles | MODIS, Amazon | NOAA-20, 5 northern tiles | MODIS high-end gap |
+|---|---|---|---|---|
+| None | 88 of 409 | 13 of 79 | 36 of 210 | 0.44 |
+| Mean offset | 1 of 409 | 3 of 79 | 8 of 210 | 0.36 |
+| Range matching | 1 of 409 | 3 of 79 | 10 of 210 | 0.22 |
+| Per-pixel offset | 1 of 409 | 3 of 79 | 8 of 210 | 0.35 |
+
+High-end gap: worst 90th-percentile difference, averaged over the tests on the northern tiles.
+All methods remove most of the average bias; range matching also fits high LAI best. None removes a
+trend between satellites. In evergreen broadleaf forest in the Amazon tile, Suomi NPP and Terra
+drift apart by about 0.3 LAI per decade in June-August. NOAA-20 rises against Suomi NPP on every
+tile, and this can't show which of the two is changing.
 
 ## Speed
 
