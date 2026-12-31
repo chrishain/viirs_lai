@@ -45,6 +45,14 @@ def test_walk_gap_last_and_anomaly():
     assert np.isclose(steps[5][1][0, 0], (1 * 0.125 + 3) / 1.125)
 
 
+def test_walk_survives_two_year_gap():
+    obs = np.full((92, 1), M, "uint8")
+    obs[0] = 30
+    clim = np.full((46, 1), 2.0, "float32")
+    *_, (_, recent, gap, _) = gf.walk(obs, clim, gf.LAMBDAS)
+    assert gap[0] == gf.MAX_GAP and np.allclose(recent[:, 0], 1.0)
+
+
 def test_walk_never_uses_current_or_future_data():
     rng = np.random.default_rng(1)
     obs = rng.integers(0, 70, (92, 50)).astype("uint8")

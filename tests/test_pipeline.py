@@ -113,6 +113,19 @@ def test_rerun_skips_finished_work_and_survives_deleted_raw(make_run, monkeypatc
     steps(run, "process")
 
 
+def test_invalid_sums_from_early_version_are_redone(make_run):
+    run = make_run(tiles=TILES[:1])
+    steps(run, "process")
+    path = run.tile_dir(TILES[0]) / "sums.npy"
+    good = np.load(path)
+    bad = good.copy()
+    bad[1, 0, 6, 2, 46] = np.nan
+    np.save(path, bad)
+    assert not pl.processed(run, TILES[0])
+    steps(run, "process")
+    assert pl.processed(run, TILES[0]) and np.array_equal(np.load(path), good)
+
+
 def test_new_data_only_stacks_the_new_period(make_run):
     run = make_run(tiles=TILES[:1])
     steps(run, "process")

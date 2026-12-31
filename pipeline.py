@@ -40,10 +40,13 @@ import viirs_lai as vl
 LAND_COVER = "MCD12Q1"  # MODIS LAI files carry no biome, unlike VIIRS
 SIZE, PERIODS, MISSING = 2400, gf.PERIODS, gf.MISSING
 ROWS = 120          # tile rows per task
+LOOK_AHEAD = 10     # periods of later data that a two-sided fill can use
 BANDS = 18          # tile rows (v), each 10 degrees of latitude
 MIN_CELL = 5000     # samples a biome/season needs in a latitude band before it is fitted alone
 MIN_PERIODS = 6     # periods with data a pixel needs; low enough for short Arctic summers
 METHODS = "0 observed, 1 climatology + anomaly, 2 climatology only, 3 vegetated but not filled"
+GAP_TEXT = {False: "8-day periods since the last observation",
+            True: "8-day periods to the nearest observation, before or after"}
 
 
 # ---------- small helpers ----------
@@ -107,7 +110,11 @@ class Run:
         self.dates = [dt.date.fromisoformat(d) for d in self.cfg["dates"]]
         first, last = self.cfg["clim_years"]
         self.clim_years = list(range(first, last + 1))
-        self.years = list(range(first, max([last] + [d.year for d in self.dates]) + 1))
+        self.two_sided = self.cfg.get("two_sided", False)
+        self.last_day = max([dt.date(last, 12, 31)] + [vl.period_for(d)[1] for d in self.dates])
+        if self.two_sided:  # also fetch what follows the last date; later data adds nothing
+            self.last_day = max(self.last_day, max(self.dates) + dt.timedelta(days=8 * LOOK_AHEAD))
+        self.years = list(range(first, self.last_day.year + 1))
 
     @property
     def family(self):
@@ -147,6 +154,8 @@ class Run:
         # MODIS only, so that existing VIIRS runs keep their finished climatologies
         extra = {"land_cover": load_json(self.tile_dir(tile) / "land_cover.json")} \
             if self.family == "modis" else {}
+        if self.two_sided:  # needs its own fitting sums
+            extra["two_sided"] = True
         return dict(extra, key=self.stack_key, years=self.cfg["clim_years"],
                     max_interp=self.cfg["max_interp"],
                     files={d: n for d, n in files.items() if d[:4] in years})
@@ -177,7 +186,7 @@ def plan(a):
         raise SystemExit("Give --dates or --date-range")
     if dates[0].year < a.clim_years[0]:
         raise SystemExit("Dates to fill can't be earlier than the first climatology year")
-    if dates[0].year <= a.clim_years[1]:
+    if dates[0].year <= a.clim_years[1] and not a.two_sided:
         print("NOTE: some dates fall inside the climatology years, so the normal for those "
               "dates includes later data. Fine for retrospective use, not for testing.")
     grid = vl.make_grid(a.bbox, a.res)
@@ -194,7 +203,8 @@ def plan(a):
     save_json(a.run / "config.json", dict(
         bbox=a.bbox, res=a.res, resampling=a.resampling, sensors=sorted(a.sensors),
         clim_years=a.clim_years, dates=[str(d) for d in dates], qc=qc,
-        max_interp=a.max_interp, tiles=sorted(tiles, key=lambda t: (t[1], t[0]))))
+        max_interp=a.max_interp, tiles=sorted(tiles, key=lambda t: (t[1], t[0])),
+        **({"two_sided": True} if a.two_sided else {})))
     # read by slurm/submit.sh
     save(a.run / "counts.txt", lambda f: f.write(f"{len(tiles)} {len(dates)}\n".encode()))
     print(f"{len(tiles)} tiles, {len(dates)} dates; output grid {grid[1]} x {grid[2]}")
@@ -205,7 +215,7 @@ def plan(a):
 def find_files(run, tile):
     """Search NASA's catalogue for one tile. Returns ({day: [names]}, {name: granule})."""
     import earthaccess
-    last = max([dt.date(run.clim_years[-1], 12, 31)] + [vl.period_for(d)[1] for d in run.dates])
+    last = run.last_day
     granules = {}
     for sensor in run.cfg["sensors"]:
         product = vl.SENSORS[sensor]
@@ -318,17 +328,39 @@ def load_biome(folder, row):
     return biome, np.isin(biome, list(gf.BIOMES))
 
 
+def hide_three(lai, years, year, donor):
+    """Lay a donor year's real gaps over a year and its neighbours.
+
+    Returns the usable observations for the three years, and the hidden good pixels of the
+    middle year, which serve as truth.
+    """
+    i = years.index(year)
+    gone = lai[years.index(donor)] == MISSING
+    empty = np.full_like(lai[0], MISSING)
+    three = [lai[j] if 0 <= j < len(years) else empty for j in (i - 1, i, i + 1)]
+    obs = np.concatenate([np.where(gone, MISSING, x) for x in three])
+    return obs, np.where(gone, lai[i], MISSING)
+
+
 def _climate_strip(job):
-    folder, row, clim_years, (early, fit_years, donors), max_interp = job
+    folder, row, clim_years, (early, fit_years, donors), max_interp, two_sided = job
     biome, keep = load_biome(folder, row)
     lai = load_strip(folder, clim_years, row)[:, :, keep]
     full = np.full((PERIODS, keep.size), np.nan, "float16")
+    extra = 0
     if not keep.any():
-        return row, full, gf.fit_sums(lai, biome[keep], None, clim_years, fit_years, donors)
+        return row, full, gf.fit_sums(lai, biome[keep], None, clim_years, fit_years, donors), extra
     opts = dict(min_periods=MIN_PERIODS, max_interp=max_interp)
     full[:, keep] = gf.climatology(lai, **opts)
     early_clim = gf.climatology(lai[:len(early)], **opts)
-    return row, full, gf.fit_sums(lai, biome[keep], early_clim, clim_years, fit_years, donors)
+    if two_sided:
+        for year in fit_years:
+            for donor in donors:
+                obs, truth = hide_three(lai, clim_years, year, donor)
+                extra = extra + gf.two_sided_sums(
+                    truth, biome[keep], early_clim, gf.both_sides(obs, early_clim, gf.LAMBDAS))
+    return (row, full, gf.fit_sums(lai, biome[keep], early_clim, clim_years, fit_years, donors),
+            extra)
 
 
 def process(run, tile, a):
@@ -369,29 +401,47 @@ def process(run, tile, a):
         save_json(folder / "stacked.json", dict(key=run.stack_key, days=done))
         print(f"stacked {len(days)} periods of {year}", flush=True)
 
-    signature = run.clim_signature(tile, files)
-    if load_json(folder / "clim.json") != signature:
-        clim, sums = np.empty((PERIODS, SIZE, SIZE), "float16"), 0
-        jobs = [(folder, r, run.clim_years, run.fit_setup(), run.cfg["max_interp"])
+    if not climate_done(run, tile, files):
+        clim, sums, sums2 = np.empty((PERIODS, SIZE, SIZE), "float16"), 0, 0
+        jobs = [(folder, r, run.clim_years, run.fit_setup(), run.cfg["max_interp"],
+                 run.two_sided)
                 for r in range(0, SIZE, ROWS)]
-        for row, part, s in run_jobs(_climate_strip, jobs, a.workers):
+        for row, part, s, s2 in run_jobs(_climate_strip, jobs, a.workers):
             clim[:, row:row + ROWS] = part.reshape(PERIODS, -1, SIZE)
-            sums = sums + s
+            sums, sums2 = sums + s, sums2 + s2
         save(folder / "clim.npy", lambda f: np.save(f, clim))
         save(folder / "sums.npy", lambda f: np.save(f, sums))
-        save_json(folder / "clim.json", signature)  # written last: marks the step done
+        if run.two_sided:
+            if np.ndim(sums2) == 0:  # no vegetation anywhere in the tile
+                sums2 = np.zeros((7, len(gf.LAMBDAS), 9, 4, gf.CLASSES, gf.CLASSES))
+            save(folder / "sums2.npy", lambda f: np.save(f, sums2))
+        save_json(folder / "clim.json", run.clim_signature(tile, files))  # written last: marks the step done
         print("climatology done")
     if a.delete_raw:
         shutil.rmtree(run.raw(tile), ignore_errors=True)
 
 
+def climate_done(run, tile, files) -> bool:
+    folder = run.tile_dir(tile)
+    if load_json(folder / "clim.json") != run.clim_signature(tile, files):
+        return False
+    # an early version could store invalid sums after two-year gaps; redo those tiles
+    return bool(np.isfinite(np.load(folder / "sums.npy")).all())
+
+
 def processed(run, tile) -> bool:
     files = run.files(tile)
-    return bool(files) and not run.to_stack(tile, files) and \
-        load_json(run.tile_dir(tile) / "clim.json") == run.clim_signature(tile, files)
+    return bool(files) and not run.to_stack(tile, files) and climate_done(run, tile, files)
 
 
 # ---------- fit ----------
+def two_sided_rmse(sums, par):
+    n, aa, bb, ab, at, bt, tt = sums[:, gf.LAMBDAS.index(par["lam2"])]
+    a, b = par["weights"]
+    sse = tt - 2 * (a * at + b * bt) + a * a * aa + b * b * bb + 2 * a * b * ab
+    return math.sqrt(sse.sum() / max(n.sum(), 1))
+
+
 def fit(run, a):
     ready = [t for t in run.tiles if processed(run, t)]
     if len(ready) < len(run.tiles):
@@ -418,12 +468,24 @@ def fit(run, a):
         near = min(fitted, key=lambda x: abs(x - v))
         for k in out:
             out[k][v] = fitted[near][k]
+    bands2 = {}
+    if run.two_sided:
+        for t in ready:
+            bands2[t[1]] = bands2.get(t[1], 0) + np.load(run.tile_dir(t) / "sums2.npy")
+        pooled2 = gf.fit_two_sided(sum(bands2.values()))
+        lam2 = pooled2["lam2"]
+        fitted2 = {v: gf.fit_two_sided(s, lam2, pooled2) for v, s in bands2.items()}
+        for k in ("weights", "sigma2"):
+            out[k] = np.stack([fitted2[min(fitted2, key=lambda x: abs(x - v))][k]
+                               for v in range(BANDS)])
+        out["lam2"] = lam2
     save(run.dir / "params.npz", lambda f: np.savez(f, lam=lam, **out))
 
     lines = ["# Error on good pixels hidden with real cloud gaps", "",
              f"Held-out years {run.fit_setup()[1]}; anomaly memory (lambda) {lam}.", "",
-             "| Latitude | Hidden pixels | Climatology RMSE | Climatology + anomaly RMSE |",
-             "|---|---|---|---|"]
+             "| Latitude | Hidden pixels | Climatology RMSE | Climatology + anomaly RMSE |"
+             + (" Two-sided RMSE |" if run.two_sided else ""),
+             "|---|---|---|---|" + ("---|" if run.two_sided else "")]
     for v in sorted(bands):
         n, cross, square, target = bands[v][:, li]
         k = np.arange(n.shape[-1])
@@ -433,47 +495,66 @@ def fit(run, a):
             sse = (target - 2 * f * cross + f ** 2 * square)[..., 1:].sum()
             lines.append(f"| {80 - 10 * v} to {90 - 10 * v} | {int(total):,} | "
                          f"{math.sqrt(target[..., 1:].sum() / total):.3f} | "
-                         f"{math.sqrt(sse / total):.3f} |")
+                         f"{math.sqrt(sse / total):.3f} |"
+                         + (f" {two_sided_rmse(bands2[v], fitted2[v]):.3f} |" if bands2 else ""))
     save(run.dir / "fit_report.md", lambda f: f.write(("\n".join(lines) + "\n").encode()))
     print("\n".join(lines))
 
 
 # ---------- fill ----------
-def predict(normal, recent, gap, biome, season, par, lat_pos):
-    """gapfill.predict, blended linearly between latitude-band centres to avoid steps."""
+def blend(lat_pos, par, func):
+    """Apply func(parameters of one band), blended linearly between latitude-band centres."""
     low = np.floor(lat_pos).astype(int)
     w = lat_pos - low
     fill, sigma = 0, 0
     for band, weight in ((low, 1 - w), (low + 1, w)):
         for b in np.unique(band):
             c = min(max(b, 0), BANDS - 1)
-            f, s = gf.predict(normal, recent, gap, biome, season,
-                              {k: par[k][c] for k in ("alpha", "rho", "sigma")})
+            f, s = func({k: x[c] for k, x in par.items() if np.ndim(x)})
             share = np.where(band == b, weight, 0)
             fill, sigma = fill + share * f, sigma + share * s
     return fill, sigma
 
 
+def predict(normal, recent, gap, biome, season, par, lat_pos):
+    """gapfill.predict, without steps between latitude bands."""
+    return blend(lat_pos, par, lambda q: gf.predict(normal, recent, gap, biome, season, q))
+
+
 def _fill_strip(job):
-    folder, v, row, year, periods, par = job
+    folder, v, row, year, periods, par, two_sided = job
     biome, keep = load_biome(folder, row)
-    obs = load_strip(folder, [year - 1, year], row).reshape(2 * PERIODS, -1)
+    years = [year - 1, year] + ([year + 1] if two_sided else [])
+    obs = load_strip(folder, years, row).reshape(len(years) * PERIODS, -1)
     clim = np.load(folder / "clim.npy", mmap_mode="r")[:, row:row + ROWS]
     clim = clim.reshape(PERIODS, -1)[:, keep].astype("float32")
     rows = np.repeat(np.arange(row, row + ROWS), SIZE)[keep]
     lat_pos = v + (rows + 0.5) / SIZE - 0.5  # 0 at the centre of band 0, 1 at band 1, ...
-    n = keep.size
+    n, bio = keep.size, biome[keep]
+
+    fills = {}
+    if two_sided:
+        before, gap_b, _, after, gap_a, _ = gf.both_sides(obs[:, keep], clim, (par["lam2"],), periods)
+        for p in periods:
+            nearest = np.where((gap_b[p] > 0) & ((gap_b[p] <= gap_a[p]) | (gap_a[p] == 0)),
+                               gap_b[p], gap_a[p])
+            fills[p] = (*blend(lat_pos, par, lambda q: gf.predict_two_sided(
+                clim[p], before[p, 0], gap_b[p], after[p, 0], gap_a[p], bio, gf.SEASON[p], q)),
+                nearest) if keep.any() else None
+    else:
+        for t, recent, gap, _ in gf.walk(obs[:PERIODS + max(periods) + 1, keep], clim, (par["lam"],)):
+            p = t - PERIODS
+            if p in periods:
+                fills[p] = (*predict(clim[p], recent[0], gap, bio, gf.SEASON[p], par, lat_pos),
+                            gap) if keep.any() else None
     out = {}
-    for t, recent, gap, _ in gf.walk(obs[:PERIODS + max(periods) + 1, keep], clim, (par["lam"],)):
-        p = t - PERIODS
-        if p not in periods:
-            continue
-        now = obs[t]
+    for p, found in fills.items():
+        now = obs[PERIODS + p]
         seen = now != MISSING
         lai, sigma = np.full(n, -1, "int16"), np.full(n, -1, "int16")
         method, gaps = np.full(n, 255, "uint8"), np.full(n, 255, "uint8")
-        if keep.any():
-            fill, err = predict(clim[p], recent[0], gap, biome[keep], gf.SEASON[p], par, lat_pos)
+        if found is not None:
+            fill, err, gap = found
             ok = np.isfinite(fill)
             lai[keep] = np.where(ok, np.rint(np.nan_to_num(fill) * 100), -1)
             sigma[keep] = np.where(ok, np.rint(err * 100), -1)
@@ -491,13 +572,15 @@ def fill(run, tile, a):
         raise SystemExit("This tile is not fully processed; run download and process again")
     with np.load(run.dir / "params.npz") as z:
         par = {k: z[k] if z[k].ndim else float(z[k]) for k in z.files}
+    if run.two_sided and "weights" not in par:
+        raise SystemExit("params.npz has no two-sided fit; run the fit step again")
     folder, files = run.tile_dir(tile), run.files(tile)
     for year in sorted({d.year for d in run.dates}):
         dates = {period_index(d): d for d in run.dates if d.year == year}
         for d in dates.values():
             if f"{d:%Y%j}" not in files:
-                print(f"NOTE: no file for {d}; the whole tile is filled from past data")
-        jobs = [(folder, tile[1], r, year, sorted(dates), par) for r in range(0, SIZE, ROWS)]
+                print(f"NOTE: no file for {d}; the whole tile is filled from other dates")
+        jobs = [(folder, tile[1], r, year, sorted(dates), par, run.two_sided) for r in range(0, SIZE, ROWS)]
         parts = list(run_jobs(_fill_strip, jobs, a.workers))
         for p, d in dates.items():
             layers = [np.concatenate([x[p][i] for x in parts]) for i in range(4)]
@@ -535,7 +618,7 @@ def merge(run, date, a):
                   ("gap", "uint8", 255, Resampling.max, "Longest gap, in 8-day periods")]
     else:
         specs += [("method", "uint8", 255, how, METHODS),
-                  ("gap", "uint8", 255, how, "8-day periods since the last observation")]
+                  ("gap", "uint8", 255, how, GAP_TEXT[run.two_sided])]
     specs.append(("sigma", "float32", vl.NODATA, how, "Expected error of filled values (LAI)"))
 
     def work(item):
@@ -559,7 +642,7 @@ def merge(run, date, a):
     folder = run.dir / "composites"
     folder.mkdir(parents=True, exist_ok=True)
     start, end = vl.period_for(date)
-    tags = dict(PERIOD_START=str(start), PERIOD_END=str(end), GAP_FILLED="yes",
+    tags = dict(PERIOD_START=str(start), PERIOD_END=str(end), GAP_FILLED="two-sided" if run.two_sided else "past data only",
                 SENSORS=",".join(run.cfg["sensors"]), QC_OPTIONS=str(run.cfg["qc"]),
                 CLIMATOLOGY_YEARS="{}-{}".format(*run.cfg["clim_years"]), RESAMPLING=how.name,
                 TILES=",".join("h{:02d}v{:02d}".format(*t) for t in have))
@@ -619,6 +702,8 @@ def build_parser():
                            metavar=("FIRST", "LAST"))
             s.add_argument("--dates", nargs="+", metavar="YYYY-MM-DD")
             s.add_argument("--date-range", nargs=2, metavar=("START", "END"))
+            s.add_argument("--two-sided", action="store_true",
+                           help="for past dates: also use observations after each gap")
             s.add_argument("--max-interp", type=int, default=4,
                            help="don't fill periods further than this many periods from any "
                                 "with enough history (keeps Arctic winter empty)")

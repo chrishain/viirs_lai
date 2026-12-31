@@ -107,14 +107,16 @@ def walk(obs, clim, lambdas):
     A gap of 0 means there is no earlier observation.
     """
     n = obs.shape[1]
-    total = np.zeros((len(lambdas), n), "float32")
+    # float64: over a two-year gap the weights shrink below what float32 can hold
+    total = np.zeros((len(lambdas), n), "float64")
     weight = np.zeros_like(total)
     gap = np.zeros(n, "int16")
     last = np.full(n, np.nan, "float32")
-    lam = np.array(lambdas, "float32")[:, None]
+    lam = np.array(lambdas, "float64")[:, None]
     for t in range(len(obs)):
         with np.errstate(invalid="ignore", divide="ignore"):
-            yield t, np.where(gap > 0, total / weight, np.nan), np.minimum(gap, MAX_GAP), last
+            recent = np.where(gap > 0, total / weight, np.nan).astype("float32")
+        yield t, recent, np.minimum(gap, MAX_GAP), last
         normal = clim[t % PERIODS]
         ok = (obs[t] != MISSING) & np.isfinite(normal)
         value = obs[t] * np.float32(SCALE)
@@ -134,6 +136,94 @@ def fit_decay(cross, square):
     gain = 2 * alpha * top - alpha ** 2 * bottom  # reduction in squared error
     best = int(np.argmax(gain))
     return float(alpha[best]), float(RHOS[best]), float(gain[best])
+
+
+# ---------- two-sided fill, for past dates ----------
+# fill = normal + a * anomaly_before + b * anomaly_after, with a and b fitted by least squares
+# for each biome, season and pair of distances to the nearest observations on either side.
+GAP_CLASS = np.array([0, 1, 2, 3, 4, 5, 5, 6, 6, 6] + [7] * (MAX_GAP - 9))  # 0 = none
+CLASSES = 8
+
+
+def both_sides(obs, clim, lambdas, periods=range(PERIODS)):
+    """What is known before and after each period of the middle year of three.
+
+    obs is (3 * 46, pixels). Returns arrays shaped (46, ...) for each side: anomaly per
+    lambda (0 where there is none), gap (0 where there is none) and nearest value.
+    """
+    n = obs.shape[1]
+    wanted = set(periods)
+    sides = []
+    # running the same walk on reversed time gives the view from after the gap
+    for data, normal, place in ((obs[:2 * PERIODS], clim, lambda t: t - PERIODS),
+                                (obs[PERIODS:][::-1], clim[::-1], lambda t: 2 * PERIODS - 1 - t)):
+        anomaly = np.zeros((PERIODS, len(lambdas), n), "float32")
+        gaps = np.zeros((PERIODS, n), "int16")
+        value = np.full((PERIODS, n), np.nan, "float32")
+        for t, recent, gap, last in walk(data, normal, lambdas):
+            if t >= PERIODS and place(t) in wanted:
+                p = place(t)
+                anomaly[p], gaps[p], value[p] = np.nan_to_num(recent), gap, last
+        sides += [anomaly, gaps, value]
+    return sides
+
+
+def two_sided_sums(truth, biome, clim, sides):
+    """Sums for the fit: n, aa, bb, ab, at, bt, tt per lambda, biome, season, distances."""
+    before, gap_b, _, after, gap_a, _ = sides
+    lams = before.shape[1]
+    out = np.zeros((7, lams, 9, 4, CLASSES, CLASSES))
+    size = 9 * CLASSES * CLASSES
+    for p in range(PERIODS):
+        k = np.nonzero((truth[p] != MISSING) & np.isfinite(clim[p])
+                       & ((gap_b[p] > 0) | (gap_a[p] > 0)))[0]
+        cell = (biome[k] * CLASSES + GAP_CLASS[gap_b[p, k]]) * CLASSES + GAP_CLASS[gap_a[p, k]]
+        t = (truth[p, k] * SCALE - clim[p, k]).astype("float64")
+        for i in range(lams):
+            a, b = before[p, i, k].astype("float64"), after[p, i, k].astype("float64")
+            for j, w in enumerate((np.ones(k.size), a * a, b * b, a * b, a * t, b * t, t * t)):
+                out[j, i, :, SEASON[p]] += np.bincount(cell, w, size).reshape(9, CLASSES, CLASSES)
+    return out
+
+
+def _solve(sums):
+    n, aa, bb, ab, at, bt, tt = sums
+    ridge = 1e-6 * (aa + bb) + 1e-9  # keeps cells with nothing on one side solvable
+    det = (aa + ridge) * (bb + ridge) - ab ** 2
+    a = ((bb + ridge) * at - ab * bt) / det
+    b = ((aa + ridge) * bt - ab * at) / det
+    sse = tt - 2 * (a * at + b * bt) + a * a * aa + b * b * bb + 2 * a * b * ab
+    return np.stack([a, b]), np.maximum(sse, 0)
+
+
+def fit_two_sided(sums, lam=None, parent=None, min_count=500):
+    """Weights and expected error. Sparse cells use the parent fit, else all biomes together."""
+    if lam is None:
+        best = int(np.argmin([_solve(sums[:, i])[1].sum() for i in range(sums.shape[1])]))
+    else:
+        best = LAMBDAS.index(lam)
+    s = sums[:, best]
+    weights, sse = _solve(s)
+    sigma = np.sqrt(sse / np.maximum(s[0], 1))
+    if parent is None:
+        pooled = s.sum(axis=1, keepdims=True)
+        pw, psse = _solve(pooled)
+        total = np.sqrt(sse.sum() / max(s[0].sum(), 1))
+        thin = pooled[0] < min_count  # nothing to learn from: plain climatology
+        pw = np.where(thin, 0, pw)
+        ps = np.where(thin, total, np.sqrt(psse / np.maximum(pooled[0], 1)))
+    else:
+        pw, ps = parent["weights"], parent["sigma2"]
+    few = s[0] < min_count
+    return dict(lam2=LAMBDAS[best], weights=np.where(few, pw, weights),
+                sigma2=np.where(few, ps, sigma))
+
+
+def predict_two_sided(normal, before, gap_b, after, gap_a, biome, season, par):
+    """Filled LAI and its expected error, using observations from either side."""
+    cell = (biome, season, GAP_CLASS[gap_b], GAP_CLASS[gap_a])
+    a, b = par["weights"][(0, *cell)], par["weights"][(1, *cell)]
+    return np.clip(normal + a * before + b * after, 0, 10), par["sigma2"][cell]
 
 
 # ---------- data ----------

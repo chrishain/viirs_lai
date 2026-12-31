@@ -72,8 +72,10 @@ SBATCH_EXTRA="--account=MYPROJECT" bash slurm/submit.sh
   VIIRS: 0 clear, 1 probably clear, 2 probably cloudy, 3 cloudy.
 - **Terra stopped collecting data on 1 December 2026**, and Aqua is due to end too. Use MODIS for
   the long record and VIIRS for ongoing near-real-time work.
-- **Orbit drift.** Terra's overpass time has drifted since 2020 and Aqua's since 2021. Check for
-  false anomalies before relying on those years.
+- **Late MODIS years read low.** On matched h11v05 forest pixels in June-August, MODIS was 0.3-0.4
+  LAI below NOAA-20 in 2018-2022, 0.6 in 2023, 0.8 in 2024 and 1.2 in 2025. Orbit drift is the
+  likely cause, not a proven one. Avoid 2023 onwards for trends, and prefer `--clim-years`
+  ending in 2022: the last two climatology years are also used to fit the fill.
 - **MODIS and VIIRS can't be mixed in one run**, because offsets between them aren't corrected.
 - **Land cover** comes from MCD12Q1, using the newest map within the climatology years.
 - **Size.** For 2003-2024 plus half of 2025, tile h11v05 has 2,068 files (16.5 GB).
@@ -168,10 +170,42 @@ the new files are downloaded and stacked.
 - `*_lai.tif`: observed LAI where available, otherwise filled
 - `*_method.tif`: 0 observed, 1 climatology + anomaly, 2 climatology only, 3 not filled.
   At coarse resolution this is replaced by `*_pctobs.tif`, the percentage that was observed
-- `*_gap.tif`: 8-day periods since the last observation (the longest, at coarse resolution)
+- `*_gap.tif`: 8-day periods since the last observation, or to the nearest one on either side with
+  `--two-sided` (the longest, at coarse resolution)
 - `*_sigma.tif`: expected error of filled values
 
 `RUN/fit_report.md` compares errors with and without the anomaly for each latitude band.
+
+### Past dates: two-sided filling
+
+By default only earlier data is used, as in near real time. For past dates, add `--two-sided` to
+`plan` (`PLAN_EXTRA="--two-sided"` with Slurm) to use observations after each gap as well:
+
+    fill = normal + a * anomaly before + b * anomaly after
+
+`a` and `b` are fitted by biome, season, latitude band and the distance to the data on each side.
+Up to 10 periods after the last date are downloaded too. Use a new `RUN` folder when switching.
+
+`validate_fill.py` hides good pixels under another year's real gaps and fills them again. Each
+year's normal leaves that year out, and weights are tested only on years they weren't fitted to:
+
+```bash
+python validate_fill.py --run RUN --index 0    # after the process step
+```
+
+Terra + Aqua, tile h11v05, 2000-2025, 14.5 million hidden values from 120,000 pixels:
+
+| Method | RMSE | Mean abs. error | Bias |
+|---|---|---|---|
+| Last value | 1.166 | 0.621 | -0.056 |
+| Linear interpolation | 1.002 | 0.533 | -0.011 |
+| Climatology | 0.870 | 0.450 | +0.066 |
+| Past only | 0.854 | 0.443 | +0.062 |
+| Two-sided | 0.842 | 0.439 | +0.050 |
+
+Two-sided had the lowest RMSE in all 26 years, but the gain over past-only is small. This is one
+tile. Climatology, past-only and two-sided all use other years on both sides of the test year, so
+near-real-time errors will be somewhat larger.
 
 ### How it differs from the prototype
 
