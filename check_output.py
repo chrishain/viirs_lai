@@ -102,7 +102,7 @@ im = ax.imshow(np.ma.masked_where(~valid, lai), cmap="YlGn", vmin=0, vmax=7,
                interpolation="nearest")
 fig.colorbar(im, label="Leaf area index (m²/m²)", shrink=0.8)
 ax.set(xlabel="Longitude", ylabel="Latitude",
-       title=f"VIIRS LAI, {tags['PERIOD_START']} to {tags['PERIOD_END']} ({tags['SENSORS']})\n"
+       title=f"Leaf area index, {tags['PERIOD_START']} to {tags['PERIOD_END']} ({tags['SENSORS']})\n"
              "Grey: water, non-vegetated or removed by QC")
 png = a.lai_tif.with_suffix(".png")
 fig.savefig(png, dpi=150, bbox_inches="tight")

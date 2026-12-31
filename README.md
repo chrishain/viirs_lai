@@ -1,4 +1,4 @@
-# VIIRS LAI composites
+# VIIRS and MODIS LAI composites
 
 Builds a leaf area index composite for any bounding box, date, QC choice and output
 resolution, written as Cloud Optimized GeoTIFFs in EPSG:4326.
@@ -9,7 +9,7 @@ script uses every tile that intersects the box, for the 8-day period containing 
 ## Setup
 
 ```powershell
-conda create -n viirs_lai -c conda-forge python=3.12 earthaccess rasterio h5py numpy pytest pytest-xdist matplotlib-base rio-cogeo
+conda create -n viirs_lai -c conda-forge python=3.12 earthaccess rasterio h5py pyhdf numpy pytest pytest-xdist matplotlib-base rio-cogeo
 ```
 
 Downloads need a free [NASA Earthdata account](https://urs.earthdata.nasa.gov). Log in once;
@@ -27,11 +27,12 @@ conda run -n viirs_lai python viirs_lai.py --bbox -92 24 -75 37 --date 2024-07-0
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--sensors` | all three | `snpp`, `noaa20`, `noaa21` |
+| `--sensors` | the three VIIRS | VIIRS `snpp`, `noaa20`, `noaa21`, or MODIS `terra`, `aqua` |
 | `--scf-qc` | `0,1` | 0 best, 1 saturated, 2 empirical (geometry), 3 empirical (other) |
-| `--cloud` | `0,1` | 0 clear, 1 probably clear, 2 probably cloudy, 3 cloudy |
-| `--aerosol` | `0,1,2,3` | 0 climatology, 1 low, 2 average, 3 high |
+| `--cloud` | VIIRS `0,1`; MODIS `0,3` | **codes differ**: see the MODIS section |
+| `--aerosol` | `0,1,2,3` | VIIRS: 0 climatology, 1 low, 2 average, 3 high. MODIS: 0 none or low, 1 average or high |
 | `--drop-shadow` | off | remove cloud-shadow pixels, which are kept by default |
+| `--drop-internal-cloud` | off | MODIS only: remove pixels in the internal cloud mask |
 | `--allow-cirrus`, `--allow-snow`, `--allow-dead-detector` | off | keep pixels with that condition |
 | `--resampling` | `auto` | nearest near native resolution, area average from about 0.0083° |
 | `--workers` | CPU threads minus 2 | blocks processed at once; lower it to use less memory |
@@ -46,11 +47,45 @@ averages the sensors that tie.
 
 ## Outputs
 
+File names start with `viirs_lai` or `modis_lai`.
+
 - `*_lai.tif`: leaf area index, float32, nodata -9999
 - `*_count.tif`: number of sensors used in each pixel (0 = none)
 - `*_scfqc.tif`: `SCF_QC` class of the values used, nodata 255
 
 The period, QC settings and source files are stored in each file's tags.
+
+## MODIS (Terra and Aqua)
+
+```powershell
+conda run -n viirs_lai python viirs_lai.py --bbox -92 24 -75 37 --date 2024-07-04 --sensors terra aqua
+```
+
+This uses MOD15A2H and MYD15A2H v061, on the same tiles and 8-day periods as VIIRS. On a cluster:
+
+```bash
+RUN=$SCRATCH/lai_modis_se SENSORS="terra aqua" CLIM_YEARS="2003 2024" DATES="2025-07-04" \
+SBATCH_EXTRA="--account=MYPROJECT" bash slurm/submit.sh
+```
+
+- **Cloud codes differ.** MODIS: 0 clear, 1 cloudy, 2 mixed, 3 not defined, assumed clear.
+  VIIRS: 0 clear, 1 probably clear, 2 probably cloudy, 3 cloudy.
+- **Terra stopped collecting data on 1 December 2026**, and Aqua is due to end too. Use MODIS for
+  the long record and VIIRS for ongoing near-real-time work.
+- **Orbit drift.** Terra's overpass time has drifted since 2020 and Aqua's since 2021. Check for
+  false anomalies before relying on those years.
+- **MODIS and VIIRS can't be mixed in one run**, because offsets between them aren't corrected.
+- **Land cover** comes from MCD12Q1, using the newest map within the climatology years.
+- **Size.** For 2003-2024 plus half of 2025, tile h11v05 has 2,068 files (16.5 GB).
+
+Southeast test, 3-10 July 2024, 0.005 degrees, default QC. Differences use pixels both have:
+
+| Composite | Box covered | Mean LAI | Mean difference from Suomi NPP |
+|---|---|---|---|
+| Terra | 27.6% | 2.85 | -0.19 |
+| Aqua | 23.2% | 2.96 | -0.14 |
+| Terra + Aqua | 34.8% | 2.84 | -0.26 |
+| VIIRS Suomi NPP | 31.5% | 3.03 | |
 
 ## Gap filling (prototype)
 
@@ -144,7 +179,7 @@ the new files are downloaded and stacked.
   blended between bands so tile edges don't show.
 - Periods more than 4 periods (`--max-interp`) from any with enough history are left empty, so
   Arctic winter is not invented.
-- Several satellites can be combined: the best `SCF_QC` class wins and ties are averaged.
+- Several satellites of the same family can be combined: the best `SCF_QC` class wins and ties are averaged.
 - For a fair near-real-time test, the dates must be later than the climatology years.
 
 ## Speed

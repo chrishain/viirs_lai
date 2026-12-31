@@ -6,6 +6,7 @@ dependencies:
   - earthaccess
   - rasterio
   - h5py
+  - pyhdf
   - numpy
   - matplotlib-base
   - rio-cogeo

@@ -1,4 +1,4 @@
-"""Download, gap-fill and merge every VIIRS LAI tile in a bounding box.
+"""Download, gap-fill and merge every VIIRS or MODIS LAI tile in a bounding box.
 
 Built for clusters: each step is a separate command that works on one tile (or one date), so
 a scheduler can run many at once. Steps can be rerun safely; finished work is skipped.
@@ -37,6 +37,7 @@ from rasterio.warp import Resampling, reproject
 import gapfill as gf
 import viirs_lai as vl
 
+LAND_COVER = "MCD12Q1"  # MODIS LAI files carry no biome, unlike VIIRS
 SIZE, PERIODS, MISSING = 2400, gf.PERIODS, gf.MISSING
 ROWS = 120          # tile rows per task
 BANDS = 18          # tile rows (v), each 10 degrees of latitude
@@ -108,6 +109,13 @@ class Run:
         self.clim_years = list(range(first, last + 1))
         self.years = list(range(first, max([last] + [d.year for d in self.dates]) + 1))
 
+    @property
+    def family(self):
+        return vl.family_of(self.cfg["sensors"])
+
+    def composite_path(self, date, layer):
+        return self.dir / "composites" / f"{self.family}_lai_filled_{date:%Y%m%d}_{layer}.tif"
+
     def raw(self, tile):
         return self.dir / "raw" / "h{:02d}v{:02d}".format(*tile)
 
@@ -134,9 +142,12 @@ class Run:
         done = self.stacked(tile)
         return {d: n for d, n in files.items() if done.get(d) != n}
 
-    def clim_signature(self, files):
+    def clim_signature(self, tile, files):
         years = {str(y) for y in self.clim_years}
-        return dict(key=self.stack_key, years=self.cfg["clim_years"],
+        # MODIS only, so that existing VIIRS runs keep their finished climatologies
+        extra = {"land_cover": load_json(self.tile_dir(tile) / "land_cover.json")} \
+            if self.family == "modis" else {}
+        return dict(extra, key=self.stack_key, years=self.cfg["clim_years"],
                     max_interp=self.cfg["max_interp"],
                     files={d: n for d, n in files.items() if d[:4] in years})
 
@@ -152,6 +163,7 @@ def period_index(date) -> int:
 
 # ---------- plan ----------
 def plan(a):
+    qc = vl.qc_from_args(a)  # also rejects mixed sensors
     if a.clim_years[1] - a.clim_years[0] < 4:
         raise SystemExit("--clim-years must span at least 5 years")
     dates = [dt.date.fromisoformat(d) for d in a.dates or []]
@@ -181,7 +193,7 @@ def plan(a):
     a.run.mkdir(parents=True, exist_ok=True)
     save_json(a.run / "config.json", dict(
         bbox=a.bbox, res=a.res, resampling=a.resampling, sensors=sorted(a.sensors),
-        clim_years=a.clim_years, dates=[str(d) for d in dates], qc=vl.qc_from_args(a),
+        clim_years=a.clim_years, dates=[str(d) for d in dates], qc=qc,
         max_interp=a.max_interp, tiles=sorted(tiles, key=lambda t: (t[1], t[0]))))
     # read by slurm/submit.sh
     save(a.run / "counts.txt", lambda f: f.write(f"{len(tiles)} {len(dates)}\n".encode()))
@@ -198,11 +210,10 @@ def find_files(run, tile):
     for sensor in run.cfg["sensors"]:
         product = vl.SENSORS[sensor]
         for g in earthaccess.search_data(
-                short_name=product, version=vl.VERSION,
+                short_name=product, version=vl.version_of(product),
                 temporal=(f"{run.years[0]}-01-01", last.isoformat()),
                 granule_name="{}.A*.h{:02d}v{:02d}.*".format(product, *tile)):
-            link = next(u for u in g.data_links(access="external") if u.endswith(".h5"))
-            granules[link.rsplit("/", 1)[-1]] = g
+            granules[vl.data_link(g).rsplit("/", 1)[-1]] = g
     days = {}
     for name in vl.newest_per_tile(granules):
         day = vl.parse_name(name)["day"]
@@ -211,7 +222,50 @@ def find_files(run, tile):
     return days, granules
 
 
+def find_land_cover(run, tile):
+    """Newest land-cover map inside the climatology years, so tests see no later data."""
+    import earthaccess
+    first, last = run.clim_years[0], run.clim_years[-1]
+    granules = {vl.data_link(g).rsplit("/", 1)[-1]: g for g in earthaccess.search_data(
+        short_name=LAND_COVER, version=vl.MODIS_VERSION,
+        temporal=(f"{first}-01-01", f"{last}-12-31"),
+        granule_name="{}.A*.h{:02d}v{:02d}.*".format(LAND_COVER, *tile))}
+    names = [n for n in vl.newest_per_tile(granules)
+             if first <= int(vl.parse_name(n)["day"][:4]) <= last]
+    if not names:
+        raise SystemExit(f"No {LAND_COVER} land cover for this tile in {first}-{last}")
+    name = max(names, key=lambda n: vl.parse_name(n)["day"])
+    return name, granules[name]
+
+
+def read_land_cover(path):
+    """LAI biome classes; LC_Type3 uses the same numbers as the VIIRS biome bits."""
+    (classes, _), = vl.read_hdf4(path, ("LC_Type3",))
+    return np.where(classes == MISSING, 0, classes).astype("uint8")
+
+
+def is_land_cover(path) -> bool:
+    try:
+        return read_land_cover(path).shape == (SIZE, SIZE)
+    except OSError:
+        return False
+
+
+def get_land_cover(run, tile):
+    folder = run.tile_dir(tile)
+    name, granule = find_land_cover(run, tile)
+    if load_json(folder / "land_cover.json") == name and (folder / "biome.npy").exists():
+        return
+    path, = vl.fetch({name: granule}, run.raw(tile), is_land_cover)
+    biome = read_land_cover(path)
+    save(folder / "biome.npy", lambda f: np.save(f, biome))
+    save_json(folder / "land_cover.json", name)
+    print(f"land cover from {name}")
+
+
 def download(run, tile, a):
+    if run.family == "modis":
+        get_land_cover(run, tile)
     days, granules = find_files(run, tile)
     todo = [n for names in run.to_stack(tile, days).values() for n in names]
     print(f"{sum(map(len, days.values()))} files listed, {len(todo)} still needed")
@@ -289,7 +343,10 @@ def process(run, tile, a):
     if absent:
         raise SystemExit(f"{len(absent)} files not downloaded, e.g. {absent[0]}")
 
-    if not (folder / "biome.npy").exists() and todo:
+    if run.family == "modis":
+        if not (folder / "biome.npy").exists():
+            raise SystemExit("Land cover is missing; run the download step for this tile")
+    elif not (folder / "biome.npy").exists() and todo:
         # land cover from the most recent mid-year file: the most complete coverage
         day = max(todo, key=lambda d: (-abs(int(d[4:]) - 185), d))
         qc = vl.read_tile(paths[day][0])["qc"]
@@ -312,7 +369,7 @@ def process(run, tile, a):
         save_json(folder / "stacked.json", dict(key=run.stack_key, days=done))
         print(f"stacked {len(days)} periods of {year}", flush=True)
 
-    signature = run.clim_signature(files)
+    signature = run.clim_signature(tile, files)
     if load_json(folder / "clim.json") != signature:
         clim, sums = np.empty((PERIODS, SIZE, SIZE), "float16"), 0
         jobs = [(folder, r, run.clim_years, run.fit_setup(), run.cfg["max_interp"])
@@ -331,7 +388,7 @@ def process(run, tile, a):
 def processed(run, tile) -> bool:
     files = run.files(tile)
     return bool(files) and not run.to_stack(tile, files) and \
-        load_json(run.tile_dir(tile) / "clim.json") == run.clim_signature(files)
+        load_json(run.tile_dir(tile) / "clim.json") == run.clim_signature(tile, files)
 
 
 # ---------- fit ----------
@@ -519,7 +576,7 @@ def merge(run, date, a):
             for dst in outs:
                 dst.close()
         for n, (name, dtype, *_) in zip(names, specs):
-            path = folder / f"viirs_lai_filled_{start:%Y%m%d}_{name}.tif"
+            path = run.composite_path(start, name)
             cog = Path(tmp) / f"cog_{name}.tif"
             vl.to_cog(n, cog, dtype)
             os.replace(cog, path)
@@ -535,8 +592,7 @@ def status(run):
         "process": [i for i, t in enumerate(run.tiles) if not processed(run, t)],
         "fill": [i for i, t in enumerate(run.tiles)
                  if not all(run.filled(t, d).exists() for d in run.dates)],
-        "merge": [i for i, d in enumerate(run.dates) if not (
-            run.dir / "composites" / f"viirs_lai_filled_{d:%Y%m%d}_sigma.tif").exists()]}
+        "merge": [i for i, d in enumerate(run.dates) if not run.composite_path(d, "sigma").exists()]}
     for step, items in left.items():
         total = len(run.dates) if step == "merge" else n
         print(f"{step:9s} {total - len(items)}/{total} done"
@@ -557,7 +613,8 @@ def build_parser():
                            metavar=("W", "S", "E", "N"))
             s.add_argument("--res", type=float, default=0.005)
             s.add_argument("--resampling", choices=["auto", "nearest", "average"], default="auto")
-            s.add_argument("--sensors", nargs="+", choices=vl.SENSORS, default=["noaa20"])
+            s.add_argument("--sensors", nargs="+", choices=vl.SENSORS, default=["noaa20"],
+                           help="VIIRS (snpp, noaa20, noaa21) or MODIS (terra, aqua); not both")
             s.add_argument("--clim-years", nargs=2, type=int, required=True,
                            metavar=("FIRST", "LAST"))
             s.add_argument("--dates", nargs="+", metavar="YYYY-MM-DD")

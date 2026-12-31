@@ -10,7 +10,7 @@ set -euo pipefail
 # ---- what to make ----
 RUN=${RUN:-$PWD/run}                 # put this on scratch: it can grow to hundreds of GB
 BBOX=${BBOX:-"-92 24 -75 37"}        # W S E N; start small, then try "-180 0 0 90"
-SENSORS=${SENSORS:-"noaa20"}
+SENSORS=${SENSORS:-"noaa20"}         # VIIRS: snpp noaa20 noaa21; MODIS: "terra aqua"
 CLIM_YEARS=${CLIM_YEARS:-"2018 2024"}
 DATES=${DATES:-"2025-07-04"}         # one or more dates, separated by spaces
 RES=${RES:-0.005}

@@ -1,7 +1,9 @@
-"""Composite VIIRS 8-day Leaf Area Index over a bounding box and write COGs.
+"""Composite VIIRS or MODIS 8-day Leaf Area Index over a bounding box and write COGs.
 
 Example (southeast US, Suomi NPP only):
     python viirs_lai.py --bbox -92 24 -75 37 --date 2024-07-04 --sensors snpp
+MODIS Terra and Aqua:
+    python viirs_lai.py --bbox -92 24 -75 37 --date 2024-07-04 --sensors terra aqua
 """
 from __future__ import annotations
 
@@ -27,8 +29,12 @@ from rasterio.transform import Affine, from_origin
 from rasterio.warp import Resampling, reproject
 from rasterio.windows import Window
 
-SENSORS = {"snpp": "VNP15A2H", "noaa20": "VJ115A2H", "noaa21": "VJ215A2H"}
-VERSION = "002"
+VIIRS = {"snpp": "VNP15A2H", "noaa20": "VJ115A2H", "noaa21": "VJ215A2H"}
+MODIS = {"terra": "MOD15A2H", "aqua": "MYD15A2H"}
+SENSORS = VIIRS | MODIS
+VERSION, MODIS_VERSION = "002", "061"
+# --cloud codes mean different things: VIIRS 1 is "probably clear", MODIS 1 is "cloudy"
+CLEAR = {"viirs": [0, 1], "modis": [0, 3]}
 
 # MODIS/VIIRS land sinusoidal grid
 SINU = CRS.from_proj4("+proj=sinu +lon_0=0 +x_0=0 +y_0=0 +R=6371007.181 +units=m +no_defs")
@@ -41,7 +47,24 @@ LAI_MAX_DN = 100  # larger stored values (249-255) are fill classes
 NODATA = -9999.0
 QC_NODATA = 255
 BLOCK = 2048  # output pixels processed at a time; a multiple of the 512 px file tiles
-NAME_RE = re.compile(r"(V[A-Z0-9]+)\.A(\d{7})\.h(\d\d)v(\d\d)\.(\d{3})\.(\d+)")
+NAME_RE = re.compile(r"([VM][A-Z0-9]+)\.A(\d{7})\.h(\d\d)v(\d\d)\.(\d{3})\.(\d+)")
+
+
+# ---------- sensors ----------
+def family_of(sensors) -> str:
+    """'viirs' or 'modis'. The two are never mixed, as offsets between them aren't corrected."""
+    kinds = {"modis" if s in MODIS else "viirs" for s in sensors}
+    if len(kinds) != 1:
+        raise SystemExit("Choose VIIRS sensors or MODIS sensors, not both in one run")
+    return kinds.pop()
+
+
+def version_of(product) -> str:
+    return MODIS_VERSION if product.startswith("M") else VERSION
+
+
+def data_link(granule) -> str:
+    return next(u for u in granule.data_links(access="external") if u.endswith((".h5", ".hdf")))
 
 
 # ---------- dates, names, grid ----------
@@ -56,7 +79,7 @@ def period_for(date: dt.date) -> tuple[dt.date, dt.date]:
 def parse_name(name: str) -> dict:
     m = NAME_RE.search(name)
     if not m:
-        raise ValueError(f"Not a VIIRS LAI file name: {name}")
+        raise ValueError(f"Not a VIIRS or MODIS file name: {name}")
     p, day, h, v, ver, made = m.groups()
     return dict(product=p, day=day, h=int(h), v=int(v), version=ver, made=made)
 
@@ -115,8 +138,13 @@ def tile_needed(h, v, grid) -> bool:
 
 # ---------- QC ----------
 def qc_mask(lai_qc, extra_qc, scf=(0, 1), cloud=(0, 1), aerosol=(0, 1, 2, 3),
-            shadow=True, cirrus=False, snow=False, dead_detector=False):
-    """True where a pixel passes. The four flags mean 'allow pixels with this condition'."""
+            shadow=True, cirrus=False, snow=False, dead_detector=False,
+            internal_cloud=True):
+    """True where a pixel passes. The flags mean 'allow pixels with this condition'.
+
+    Bits follow the VIIRS layout; read_modis repacks MODIS flags to match. The internal
+    cloud flag (bit 7) exists only for MODIS.
+    """
     ok = np.isin(lai_qc & 0b111, scf) & (lai_qc != QC_NODATA) & (extra_qc != QC_NODATA)
     ok &= np.isin(extra_qc & 0b11, cloud)
     ok &= np.isin((extra_qc >> 4) & 0b11, aerosol)
@@ -128,12 +156,60 @@ def qc_mask(lai_qc, extra_qc, scf=(0, 1), cloud=(0, 1), aerosol=(0, 1, 2, 3),
         ok &= (extra_qc >> 3) & 1 == 0
     if not snow:
         ok &= (extra_qc >> 6) & 1 == 0
+    if not internal_cloud:
+        ok &= (extra_qc >> 7) & 1 == 0
     return ok
 
 
 # ---------- reading ----------
+_hdf4_lock = threading.Lock()  # the HDF4 library is not thread-safe
+
+
+def read_hdf4(path, names) -> list:
+    """Return (array, attributes) for each named layer of an HDF4 file."""
+    from pyhdf.error import HDF4Error
+    from pyhdf.SD import SD, SDC
+    with _hdf4_lock:
+        try:
+            f = SD(str(path), SDC.READ)
+            try:
+                layers = [f.select(n) for n in names]
+                return [(x.get(), x.attributes()) for x in layers]
+            finally:
+                f.end()
+        except HDF4Error as err:
+            raise OSError(f"{path}: {err}") from err
+
+
+def repack_modis_qc(qc, extra):
+    """Rearrange MODIS flags into the VIIRS bit layout. The codes themselves are unchanged.
+
+    MODIS files carry no biome, so those bits stay 0; aerosol is 0 (low) or 1 (average/high).
+    """
+    new_qc = (qc >> 5) | ((qc >> 2) & 1) << 3
+    new_extra = ((qc >> 3) & 0b11 | ((extra >> 6) & 1) << 2 | ((extra >> 4) & 1) << 3
+                 | ((extra >> 3) & 1) << 4 | ((extra >> 2) & 1) << 6 | ((extra >> 5) & 1) << 7)
+    fill = (qc == QC_NODATA) | (extra == QC_NODATA)
+    return (np.where(fill, QC_NODATA, new_qc).astype("uint8"),
+            np.where(fill, QC_NODATA, new_extra).astype("uint8"))
+
+
+def read_modis(path) -> dict:
+    (lai, attrs), (qc, _), (extra, _) = read_hdf4(path, ("Lai_500m", "FparLai_QC", "FparExtra_QC"))
+    if "scale_factor" not in attrs:
+        raise ValueError(f"{path}: Lai_500m has no scale_factor attribute")
+    if not (lai.dtype == qc.dtype == extra.dtype == np.uint8):
+        raise ValueError(f"{path}: expected uint8 layers")
+    if not (lai.shape == qc.shape == extra.shape):
+        raise ValueError(f"{path}: layer shapes differ")
+    qc, extra = repack_modis_qc(qc, extra)
+    return dict(lai=lai, qc=qc, extra=extra, scale=round(float(attrs["scale_factor"]), 6))
+
+
 def read_tile(path) -> dict:
     """Read the three layers by name and check their encoding rather than assuming it."""
+    if str(path).endswith(".hdf"):
+        return read_modis(path)
     found = {}
     with h5py.File(path, "r") as f:
         def visit(name, obj):
@@ -330,13 +406,12 @@ def newest_per_tile(names):
 
 def search(product, bbox, start, grid):
     import earthaccess
-    found = earthaccess.search_data(short_name=product, version=VERSION,
+    found = earthaccess.search_data(short_name=product, version=version_of(product),
                                     bounding_box=tuple(bbox),
                                     temporal=(start.isoformat(), start.isoformat()))
     by_name = {}
     for g in found:
-        link = next(u for u in g.data_links(access="external") if u.endswith(".h5"))
-        name = link.rsplit("/", 1)[-1]
+        name = data_link(g).rsplit("/", 1)[-1]
         # a temporal search can also return a neighbouring period, so match the start day
         i = parse_name(name)
         # and NASA's footprints include tiles that only touch the box
@@ -353,12 +428,12 @@ def is_readable(path) -> bool:
         return False
 
 
-def fetch(granules: dict, cache: Path) -> list[Path]:
+def fetch(granules: dict, cache: Path, check=is_readable) -> list[Path]:
     """Return local paths, downloading only what is missing or damaged."""
     cache.mkdir(parents=True, exist_ok=True)
     paths = [cache / n for n in granules]
     with ThreadPoolExecutor(6) as pool:
-        good = list(pool.map(is_readable, paths))
+        good = list(pool.map(check, paths))
     todo = [p for p, ok in zip(paths, good) if not ok]
     print(f"  {len(paths) - len(todo)} cached, {len(todo)} to download")
     if todo:
@@ -370,7 +445,7 @@ def fetch(granules: dict, cache: Path) -> list[Path]:
         for p in todo:
             p.unlink(missing_ok=True)
         earthaccess.download([granules[p.name] for p in todo], str(cache), threads=6)
-        broken = [p.name for p in todo if not is_readable(p)]
+        broken = [p.name for p in todo if not check(p)]
         if broken:
             raise SystemExit(f"Download incomplete or unreadable: {broken}")
     return paths
@@ -392,19 +467,32 @@ def int_list(allowed):
 def add_qc_args(p):
     p.add_argument("--scf-qc", type=int_list(range(5)), default=[0, 1],
                    help="0 best, 1 saturated, 2 empirical (geometry), 3 empirical (other)")
-    p.add_argument("--cloud", type=int_list(range(4)), default=[0, 1],
-                   help="0 clear, 1 probably clear, 2 probably cloudy, 3 cloudy")
+    p.add_argument("--cloud", type=int_list(range(4)), default=None,
+                   help="VIIRS: 0 clear, 1 probably clear, 2 probably cloudy, 3 cloudy "
+                        "(default 0,1). MODIS: 0 clear, 1 cloudy, 2 mixed, 3 assumed clear "
+                        "(default 0,3)")
     p.add_argument("--aerosol", type=int_list(range(4)), default=[0, 1, 2, 3],
-                   help="0 climatology, 1 low, 2 average, 3 high")
+                   help="VIIRS: 0 climatology, 1 low, 2 average, 3 high. "
+                        "MODIS: 0 none or low, 1 average or high")
     p.add_argument("--drop-shadow", action="store_true",
                    help="remove cloud-shadow pixels (kept by default)")
+    p.add_argument("--drop-internal-cloud", action="store_true",
+                   help="MODIS only: remove pixels set in the internal cloud mask")
     for flag in ("cirrus", "snow", "dead-detector"):
         p.add_argument(f"--allow-{flag}", action="store_true")
 
 
 def qc_from_args(a) -> dict:
-    return dict(scf=a.scf_qc, cloud=a.cloud, aerosol=a.aerosol, shadow=not a.drop_shadow,
-                cirrus=a.allow_cirrus, snow=a.allow_snow, dead_detector=a.allow_dead_detector)
+    family = family_of(a.sensors)
+    qc = dict(scf=a.scf_qc, cloud=a.cloud or CLEAR[family], aerosol=a.aerosol,
+              shadow=not a.drop_shadow, cirrus=a.allow_cirrus, snow=a.allow_snow,
+              dead_detector=a.allow_dead_detector)
+    # Only stored for MODIS: a new key would make existing VIIRS pipeline runs restack
+    if family == "modis":
+        qc["internal_cloud"] = not a.drop_internal_cloud
+    elif a.drop_internal_cloud:
+        raise SystemExit("--drop-internal-cloud applies to MODIS only")
+    return qc
 
 
 def build_parser():
@@ -413,7 +501,8 @@ def build_parser():
     p.add_argument("--bbox", nargs=4, type=float, required=True, metavar=("W", "S", "E", "N"))
     p.add_argument("--date", type=dt.date.fromisoformat, required=True, help="YYYY-MM-DD")
     p.add_argument("--res", type=float, default=0.005, help="output pixel size, degrees")
-    p.add_argument("--sensors", nargs="+", choices=SENSORS, default=list(SENSORS))
+    p.add_argument("--sensors", nargs="+", choices=SENSORS, default=list(VIIRS),
+                   help="VIIRS (default: all three) or MODIS terra, aqua; not both")
     p.add_argument("--resampling", choices=["auto", "nearest", "average"], default="auto")
     add_qc_args(p)
     p.add_argument("--cache", type=Path, default=Path("data"))
@@ -460,7 +549,7 @@ def main(argv=None):
     tags = dict(PERIOD_START=str(start), PERIOD_END=str(end), REQUESTED_DATE=str(a.date),
                 SENSORS=",".join(used), QC_OPTIONS=str(qc_opts),
                 RESAMPLING=resampling.name, SOURCE_FILES=",".join(sources))
-    stem = f"viirs_lai_{start:%Y%m%d}_{'-'.join(used)}{'_' + a.tag if a.tag else ''}"
+    stem = f"{family_of(used)}_lai_{start:%Y%m%d}_{'-'.join(used)}{'_' + a.tag if a.tag else ''}"
     outputs = [("lai", "float32", NODATA, "Leaf area index (m2/m2)"),
                ("count", "uint8", None, "Sensors contributing to each pixel"),
                ("scfqc", "uint8", QC_NODATA, "SCF_QC algorithm class of the values used")]
