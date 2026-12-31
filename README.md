@@ -164,6 +164,19 @@ If compute nodes have no internet, add `DOWNLOAD_ON=login`, or use
 `DOWNLOAD_EXTRA="--partition=NAME"` to pick a data-transfer partition. Then try the full box with
 `BBOX="-180 0 0 90"` and a new `RUN` folder.
 
+For the contiguous US, `tile_lists/conus.txt` names the 14 tiles with US land. The box alone would
+add three with none. Set `TILE_LIST` (or `plan --tiles FILE`) to use a list:
+
+```bash
+RUN=$SCRATCH/lai_conus_snpp BBOX="-125 24 -66.5 49.5" TILE_LIST=tile_lists/conus.txt \
+SENSORS=snpp CLIM_YEARS="2012 2025" DATES="2025-07-04" PLAN_EXTRA="--two-sided" \
+SBATCH_EXTRA="--account=MYPROJECT" bash slurm/submit.sh
+```
+
+For a long record, add `--date-range START END` to `PLAN_EXTRA` and raise `FILL_TIME`. A two-sided
+fill took about 8 to 22 minutes per tile for each year of 46 dates (estimated from two small
+slices of h11v05, 4 workers), so 14 years can need over 5 hours.
+
 ### On one large machine, without Slurm
 
 Set up as above, then use `run_local.py` instead of `submit.sh`:
@@ -191,6 +204,14 @@ For long runs, use `tmux`, or `nohup` so it survives logging out:
 
 ```bash
 nohup python run_local.py --run /scratch/lai_se > lai_se.log 2>&1 &
+```
+
+For the 14 contiguous-US tiles on 32 cores:
+
+```bash
+python run_local.py --run /scratch/lai_conus_snpp --cores 32 --keep-raw \
+    --bbox -125 24 -66.5 49.5 --tiles tile_lists/conus.txt --sensors snpp \
+    --clim-years 2012 2025 --dates 2025-07-04 --two-sided
 ```
 
 With only `--run`, it carries on with a run that is already planned. After a failure or Ctrl-C,

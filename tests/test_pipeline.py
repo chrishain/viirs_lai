@@ -210,3 +210,25 @@ def test_latitude_blend_has_no_step():
 
 def test_compact():
     assert pl.compact([5, 0, 1, 2, 9, 8]) == "0-2,5,8-9"
+
+
+def test_plan_uses_only_listed_tiles(tmp_path, monkeypatch):
+    monkeypatch.setattr(vl, "search", lambda *a: [
+        f"VNP15A2H.A2024185.h{h:02d}v05.002.2024200000000.h5" for h in (10, 11, 12)])
+    names = tmp_path / "tiles.txt"
+    args = ["plan", "--run", str(tmp_path / "run"), "--bbox", "-100", "30", "-75", "40",
+            "--sensors", "snpp", "--clim-years", "2018", "2024", "--dates", "2025-07-04"]
+    pl.main(args)
+    assert pl.Run(tmp_path / "run").tiles == [(10, 5), (11, 5), (12, 5)]
+    names.write_text("# US only\nh12v05\n\nh10v05  # note\n")
+    pl.main(args + ["--tiles", str(names)])
+    assert pl.Run(tmp_path / "run").tiles == [(10, 5), (12, 5)]
+    for text in ("h20v05", "h1v5", "# nothing"):
+        names.write_text(text)
+        with pytest.raises(SystemExit):
+            pl.main(args + ["--tiles", str(names)])
+
+
+def test_conus_list_has_14_tiles():
+    tiles = pl.read_tile_list(Path(pl.__file__).parent / "tile_lists" / "conus.txt")
+    assert len(tiles) == 14 and {(8, 4), (13, 4), (12, 5), (8, 6)} <= tiles

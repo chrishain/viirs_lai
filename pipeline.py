@@ -24,6 +24,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -174,6 +175,15 @@ def period_index(date) -> int:
 
 
 # ---------- plan ----------
+def read_tile_list(path):
+    """Tile names such as h11v05, one per line; # starts a comment."""
+    names = [line.split("#")[0].strip() for line in path.read_text().splitlines()]
+    bad = [n for n in names if n and not re.fullmatch(r"h\d\dv\d\d", n)]
+    if bad:
+        raise SystemExit(f"{path}: not a tile name: {bad[0]}")
+    return {(int(n[1:3]), int(n[4:])) for n in names if n}
+
+
 def plan(a):
     qc = vl.qc_from_args(a)  # also rejects mixed sensors
     if a.clim_years[1] - a.clim_years[0] < 4:
@@ -202,6 +212,13 @@ def plan(a):
             tiles.add((i["h"], i["v"]))
     if not tiles:
         raise SystemExit("No tiles found for that box")
+    if a.tiles:
+        wanted = read_tile_list(a.tiles)
+        absent = ["h{:02d}v{:02d}".format(*t) for t in sorted(wanted - tiles)]
+        if absent or not wanted:
+            raise SystemExit(f"{a.tiles}: " + (f"no data in the box for {', '.join(absent)}"
+                                               if absent else "lists no tiles"))
+        tiles = wanted
     a.run.mkdir(parents=True, exist_ok=True)
     save_json(a.run / "config.json", dict(
         bbox=a.bbox, res=a.res, resampling=a.resampling, sensors=sorted(a.sensors),
@@ -697,6 +714,8 @@ def build_parser():
         if step == "plan":
             s.add_argument("--bbox", nargs=4, type=float, required=True,
                            metavar=("W", "S", "E", "N"))
+            s.add_argument("--tiles", type=Path, metavar="FILE",
+                           help="use only the tiles listed in this file, e.g. tile_lists/conus.txt")
             s.add_argument("--res", type=float, default=0.005)
             s.add_argument("--resampling", choices=["auto", "nearest", "average"], default="auto")
             s.add_argument("--sensors", nargs="+", choices=vl.SENSORS, default=["noaa20"],

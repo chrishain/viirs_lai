@@ -10,6 +10,7 @@ set -euo pipefail
 # ---- what to make ----
 RUN=${RUN:-$PWD/run}                 # put this on scratch: it can grow to hundreds of GB
 BBOX=${BBOX:-"-92 24 -75 37"}        # W S E N; start small, then try "-180 0 0 90"
+TILE_LIST=${TILE_LIST:-}             # optional file of tiles to use, e.g. tile_lists/conus.txt
 SENSORS=${SENSORS:-"noaa20"}         # VIIRS: snpp noaa20 noaa21; MODIS: "terra aqua"
 CLIM_YEARS=${CLIM_YEARS:-"2018 2024"}
 DATES=${DATES:-"2025-07-04"}         # one or more dates, separated by spaces
@@ -21,6 +22,7 @@ SBATCH_EXTRA=${SBATCH_EXTRA:-}       # e.g. "--account=myproject --partition=nor
 DOWNLOAD_EXTRA=${DOWNLOAD_EXTRA:-}   # extra options for download jobs, e.g. "--partition=transfer"
 DOWNLOAD_ON=${DOWNLOAD_ON:-jobs}     # "jobs", or "login" if compute nodes have no internet
 KEEP_RAW=${KEEP_RAW:-no}             # "yes" keeps the downloaded files after stacking
+FILL_TIME=${FILL_TIME:-01:00:00}     # limit per tile for the fill step; raise it for many dates
 PYTHON=${PYTHON:-python}             # Python from the viirs_lai environment
 
 # ---- end of settings ----
@@ -31,7 +33,7 @@ export OMP_NUM_THREADS=1 HDF5_USE_FILE_LOCKING=FALSE PYTHONUNBUFFERED=1
 # word splitting is intended for the settings that hold several values
 # shellcheck disable=SC2086
 "$PYTHON" "$PIPE" plan --run "$RUN" --bbox $BBOX --sensors $SENSORS --clim-years $CLIM_YEARS \
-    --dates $DATES --res "$RES" $PLAN_EXTRA
+    --dates $DATES --res "$RES" ${TILE_LIST:+--tiles "$TILE_LIST"} $PLAN_EXTRA
 read -r NTILES NDATES < "$RUN/counts.txt"
 TILES="0-$((NTILES - 1))"
 LOGS="$RUN/logs"
@@ -70,7 +72,7 @@ F=$(submit fit --dependency="afterok:$P" --cpus-per-task=1 --mem=4G --time=00:30
     -- fit --run "$RUN")
 echo "fit      $F"
 G=$(INDEX=$BY_INDEX submit fill --array="$TILES" --dependency="afterok:$F" --cpus-per-task=4 \
-    --mem=16G --time=01:00:00 -- fill --run "$RUN")
+    --mem=16G --time="$FILL_TIME" -- fill --run "$RUN")
 echo "fill     $G"
 M=$(INDEX=$BY_INDEX submit merge --array="0-$((NDATES - 1))" --dependency="afterok:$G" \
     --cpus-per-task=8 --mem=32G --time=02:00:00 -- merge --run "$RUN")
