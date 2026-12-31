@@ -103,3 +103,19 @@ def test_plan_errors_stop_the_run(tmp_path):
     out = subprocess.run([sys.executable, rl.__file__, "--run", str(tmp_path / "r"), "--bboxx", "1"],
                          capture_output=True, text=True)
     assert out.returncode != 0 and not (tmp_path / "r").exists()
+
+
+def test_crash_during_merge_keeps_the_finished_dates(local, capsys, monkeypatch):
+    run, go = local
+    cfg = pl.load_json(run.dir / "config.json")
+    pl.save_json(run.dir / "config.json", {**cfg, "dates": ["2025-06-26", "2025-07-04"]})
+    real = rl.run_step
+    monkeypatch.setattr(rl, "run_step", lambda r, step, name, *o: (
+        False if (step, name) == ("merge", "2025-07-04") else real(r, step, name, *o)))
+    with pytest.raises(SystemExit, match="1 merge job"):
+        go("--keep-raw")
+    monkeypatch.setattr(rl, "run_step", real)
+    capsys.readouterr()
+    go("--keep-raw")
+    out = capsys.readouterr().out
+    assert "fill: 0 of 2" in out and "merge: 1 of 2" in out

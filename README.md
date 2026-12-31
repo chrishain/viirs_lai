@@ -85,8 +85,9 @@ SBATCH_EXTRA="--account=MYPROJECT" bash slurm/submit.sh
   Suomi NPP stayed within 0.12 of NOAA-20. Orbit drift is the likely cause, not a proven one.
   Use VIIRS from 2023, and end MODIS `--clim-years` in 2022: the last two climatology years are
   also used to fit the fill. Five other tiles show the same drift, some of them weaker: see
-  [Harmonizing MODIS and VIIRS](#harmonizing-modis-and-viirs-tests-only).
-- **MODIS and VIIRS can't be mixed in one run**, because offsets between them aren't corrected.
+  [Harmonizing MODIS and VIIRS](#harmonization-tests).
+- **MODIS and VIIRS can't be mixed in an ordinary run**, because offsets between them aren't
+  corrected. To combine them, see [One record from MODIS and VIIRS](#one-record-from-modis-and-viirs).
 - **Land cover** comes from MCD12Q1, using the newest map within the climatology years.
 - **Size.** For 2003-2024 plus half of 2025, tile h11v05 has 2,068 files (16.5 GB).
 
@@ -281,10 +282,52 @@ near-real-time errors will be somewhat larger.
   main-algorithm values are averaged.
 - For a fair near-real-time test, the dates must be later than the climatology years.
 
-## Harmonizing MODIS and VIIRS (tests only)
+## One record from MODIS and VIIRS
 
-Two scripts test how to join MODIS to VIIRS, using Suomi NPP as the reference. The pipeline does
-not apply any adjustment yet.
+Suomi NPP data ended on 2 November 2026, so the joined record uses NOAA-20 as its reference:
+
+| Years | Satellite | Adjusted |
+|---|---|---|
+| 2000-2011 | Terra + Aqua (Terra only until July 2002) | to Suomi NPP, then to NOAA-20 |
+| 2012-2017 | Suomi NPP | to NOAA-20 |
+| 2018 on | NOAA-20 | no |
+
+First finish a separate run for each: MODIS (`--sensors terra aqua`, 2000-2022), Suomi NPP
+(2012-2022 or later) and NOAA-20, all covering the same tiles. The MODIS run needs `--keep-raw`,
+because each satellite is adjusted before they are averaged. One date to fill is enough for the
+MODIS and Suomi NPP runs. Then, with nothing to download:
+
+```bash
+python run_local.py --run /scratch/lai_conus_joined --cores 32 \
+    --join /scratch/lai_conus_modis /scratch/lai_conus_snpp /scratch/lai_conus_noaa20 \
+    --date-range 2000-02-18 2026-12-19 --two-sided
+```
+
+The area comes from the NOAA-20 run unless you give `--bbox` or `--tiles`. `submit.sh` does not
+support joined runs. Outputs are named `joined_lai_filled_*`, with one more layer, `*_source.tif`:
+0 filled, 1 Terra, 2 Aqua, 3 both, 4 Suomi NPP, 5 NOAA-20 (the commonest, at coarse resolution).
+`RUN/adjust_report.md` lists the differences left between satellites for every tile.
+
+- **Adjustment.** Quantile matching by biome and season, fitted per tile on matched pixels: MODIS to
+  Suomi NPP on 2012-2022, Suomi NPP to NOAA-20 on 2018-2021. It is blended between tile centres, so
+  tile edges don't show.
+- **Rounding.** LAI is stored in steps of 0.1. Adjusted values are rounded up or down at random
+  (repeatably), so small adjustments survive on average; single pixels can be off by up to 0.1.
+- **Trends.** Be careful: NOAA-20 slowly rises against Suomi NPP, and MODIS before 2012 can't be
+  checked against VIIRS.
+
+Tested on tile h11v05, 2000-2025. The steps come from comparing gap-filled data with a second
+version in which each satellite takes over two years later, for every date in two years on 6% of
+the tile:
+
+| Join | Overall step | Worst biome-season | Over 0.1 LAI |
+|---|---|---|---|
+| MODIS to Suomi NPP, 2012 | +0.04 | +0.16 (broadleaf forest, June-August) | 3 of 24 |
+| Suomi NPP to NOAA-20, 2018 | -0.02 | -0.09 | 0 of 24 |
+
+## Harmonization tests
+
+These scripts chose the method above, using Suomi NPP as the reference.
 
 ```bash
 python compare_sensors.py extract --out DIR --source terra=RAW1 --source aqua=RAW1 \
@@ -294,7 +337,8 @@ python harmonize_test.py --data DIR --biome RUN/tiles/h11v05/biome.npy
 ```
 
 `RAW` folders are a run's `raw/hXXvYY`; the biome file comes from a MODIS run. Results are in
-`DIR/comparison.md` and `DIR/harmonize_test.md`.
+`DIR/comparison.md` and `DIR/harmonize_test.md`. `join_test.py`, with the same options as
+`harmonize_test.py`, measures the step where MODIS would hand over to Suomi NPP.
 
 **When MODIS drifts.** Suomi NPP minus MODIS in June-August, all vegetation, as the change from its
 2012-2022 mean. No year up to 2022 differs from that mean by more than 0.12:

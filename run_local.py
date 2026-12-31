@@ -3,6 +3,8 @@
     python run_local.py --run /scratch/lai_se --bbox -92 24 -75 37 --sensors noaa20 \\
         --clim-years 2018 2024 --dates 2025-07-04
 
+With --join MODIS SNPP NOAA20 (three finished run folders) it makes one adjusted record instead.
+
 Options not listed below go to the plan step (see: python pipeline.py plan --help). To carry
 on with a run that is already planned, give only --run. Finished work is skipped, so the same
 command can be repeated after a failure or to add dates.
@@ -140,12 +142,18 @@ def finish(step, failed):
                          "Fix the cause and run the same command again.")
 
 
-def run_many(run, step, items, at_once, *options):
-    """items: (index, name) pairs."""
+def run_many(run, step, items, at_once, *options, done=None):
+    """items: (index, name) pairs. done(name) is called as each one succeeds."""
     with ThreadPoolExecutor(at_once) as pool:
         jobs = {pool.submit(run_step, run, step, name, "--index", i, *options): name
                 for i, name in items}
-        finish(step, [jobs[f] for f in as_completed(jobs) if not f.result()])
+        failed = []
+        for f in as_completed(jobs):
+            if not f.result():
+                failed.append(jobs[f])
+            elif done:
+                done(jobs[f])
+        finish(step, failed)
 
 
 def download_and_process(run, a, jobs, workers):
@@ -171,6 +179,14 @@ def download_and_process(run, a, jobs, workers):
         failed["process"] = [working[f] for f in as_completed(working) if not f.result()]
     finish("download", failed["download"])
     finish("process", failed["process"])
+
+
+def join_and_process(run, a, jobs, workers):
+    """A joined run reads three finished runs: match every tile, fit the adjustments, stack."""
+    tiles = [(i, tile_name(t)) for i, t in enumerate(run.tiles)]
+    run_many(run, "match", tiles, jobs, "--workers", workers)
+    finish("adjust", [] if run_step(run, "adjust", "all") else ["all"])
+    run_many(run, "process", tiles, jobs, "--workers", workers)
 
 
 # ---------- what still needs doing ----------
@@ -253,8 +269,8 @@ def main(argv=None):
     record = pl.load_json(record_path, {})
     begin = time.time()
     try:
-        print("download and process", flush=True)
-        download_and_process(run, a, jobs, workers)
+        print("match, adjust and process" if run.joined else "download and process", flush=True)
+        (join_and_process if run.joined else download_and_process)(run, a, jobs, workers)
 
         if needs_fit(run, record):
             print("fit", flush=True)
@@ -268,9 +284,12 @@ def main(argv=None):
 
         dates = [(i, str(d)) for i, d in enumerate(run.dates) if needs_merge(run, d, record)]
         print(f"merge: {len(dates)} of {len(run.dates)} dates need it", flush=True)
-        run_many(run, "merge", dates, merges, "--workers", min(MERGE_WORKERS, a.cores))
-        record.setdefault("merge", {}).update({d: merge_settings(run) for _, d in dates})
-        pl.save_json(record_path, record)
+
+        def merged(date):  # saved one by one, so a crash doesn't lose the finished ones
+            record.setdefault("merge", {})[date] = merge_settings(run)
+            pl.save_json(record_path, record)
+
+        run_many(run, "merge", dates, merges, "--workers", min(MERGE_WORKERS, a.cores), done=merged)
     finally:
         stop_children()  # nothing may keep running in the background
     print(f"finished in {(time.time() - begin) / 60:.1f} min; "

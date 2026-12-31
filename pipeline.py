@@ -12,6 +12,9 @@ a scheduler can run many at once. Steps can be rerun safely; finished work is sk
     status    list what is unfinished
     all       run everything in order on one machine
 
+Runs planned with --join combine finished MODIS, Suomi NPP and NOAA-20 runs into one record.
+They use match (per tile) and adjust (all tiles) in place of download; see joined.py.
+
     python pipeline.py plan --run RUN --bbox -180 0 0 90 --sensors noaa20 \\
         --clim-years 2018 2024 --dates 2025-07-04
     python pipeline.py download --run RUN --index 0
@@ -118,8 +121,12 @@ class Run:
         self.years = list(range(first, self.last_day.year + 1))
 
     @property
+    def joined(self):
+        return "join" in self.cfg
+
+    @property
     def family(self):
-        return vl.family_of(self.cfg["sensors"])
+        return "joined" if self.joined else vl.family_of(self.cfg["sensors"])
 
     def composite_path(self, date, layer):
         return self.dir / "composites" / f"{self.family}_lai_filled_{date:%Y%m%d}_{layer}.tif"
@@ -136,6 +143,9 @@ class Run:
     @property
     def stack_key(self):
         """Settings that change the stacked data; a different key forces a restack."""
+        if self.joined:
+            import joined
+            return joined.stack_key(self)
         key = [self.cfg["qc"], self.cfg["sensors"]]
         if len(self.cfg["sensors"]) > 1:  # an earlier merging rule read low in dense vegetation
             key.append("main algorithm averaged")
@@ -185,7 +195,11 @@ def read_tile_list(path):
 
 
 def plan(a):
-    qc = vl.qc_from_args(a)  # also rejects mixed sensors
+    if not a.join:
+        if not (a.bbox and a.clim_years):
+            raise SystemExit("--bbox and --clim-years are required")
+        qc = vl.qc_from_args(a)  # also rejects mixed sensors
+    a.clim_years = a.clim_years or [2000, 2025]
     if a.clim_years[1] - a.clim_years[0] < 4:
         raise SystemExit("--clim-years must span at least 5 years")
     dates = [dt.date.fromisoformat(d) for d in a.dates or []]
@@ -202,6 +216,8 @@ def plan(a):
     if dates[0].year <= a.clim_years[1] and not a.two_sided:
         print("NOTE: some dates fall inside the climatology years, so the normal for those "
               "dates includes later data. Fine for retrospective use, not for testing.")
+    if a.join:
+        return plan_joined(a, dates)
     grid = vl.make_grid(a.bbox, a.res)
     tiles = set()
     # July has every land tile; tiles in polar darkness are absent in winter
@@ -219,12 +235,35 @@ def plan(a):
             raise SystemExit(f"{a.tiles}: " + (f"no data in the box for {', '.join(absent)}"
                                                if absent else "lists no tiles"))
         tiles = wanted
+    save_plan(a, dates, tiles, sensors=sorted(a.sensors), qc=qc)
+
+
+def plan_joined(a, dates):
+    """A run made from three finished ones: no search, and the NOAA-20 run's area by default."""
+    import joined
+    runs = dict(zip(joined.RUNS, map(Run, a.join)))
+    joined.check_sources(runs)
+    tiles = set(runs["noaa20"].tiles)
+    if a.tiles:
+        tiles = read_tile_list(a.tiles)
+    for r in runs.values():
+        if tiles - set(r.tiles):
+            absent = ", ".join("h{:02d}v{:02d}".format(*t) for t in sorted(tiles - set(r.tiles)))
+            raise SystemExit(f"{r.dir} does not have {absent}; use --tiles to leave them out")
+    a.bbox = a.bbox or runs["noaa20"].cfg["bbox"]
+    save_plan(a, dates, tiles, sensors=["terra", "aqua", "snpp", "noaa20"],
+              qc={k: r.cfg["qc"] for k, r in runs.items()},
+              join=dict({k: str(r.dir.resolve()) for k, r in runs.items()}, starts=joined.STARTS))
+
+
+def save_plan(a, dates, tiles, **more):
+    grid = vl.make_grid(a.bbox, a.res)
     a.run.mkdir(parents=True, exist_ok=True)
     save_json(a.run / "config.json", dict(
-        bbox=a.bbox, res=a.res, resampling=a.resampling, sensors=sorted(a.sensors),
-        clim_years=a.clim_years, dates=[str(d) for d in dates], qc=qc,
+        bbox=a.bbox, res=a.res, resampling=a.resampling,
+        clim_years=a.clim_years, dates=[str(d) for d in dates],
         max_interp=a.max_interp, tiles=sorted(tiles, key=lambda t: (t[1], t[0])),
-        **({"two_sided": True} if a.two_sided else {})))
+        **more, **({"two_sided": True} if a.two_sided else {})))
     # read by slurm/submit.sh
     save(a.run / "counts.txt", lambda f: f.write(f"{len(tiles)} {len(dates)}\n".encode()))
     print(f"{len(tiles)} tiles, {len(dates)} dates; output grid {grid[1]} x {grid[2]}")
@@ -294,6 +333,8 @@ def get_land_cover(run, tile):
 
 
 def download(run, tile, a):
+    if run.joined:
+        raise SystemExit("A joined run downloads nothing; use the match step")
     if run.family == "modis":
         get_land_cover(run, tile)
     days, granules = find_files(run, tile)
@@ -386,18 +427,20 @@ def _climate_strip(job):
 def process(run, tile, a):
     folder, files = run.tile_dir(tile), run.files(tile)
     if files is None:
-        raise SystemExit("files.json is missing; run the download step for this tile")
+        raise SystemExit(f"files.json is missing; run the {'match' if run.joined else 'download'} "
+                         "step for this tile")
     if not files:
         raise SystemExit("NASA lists no files for this tile")
     todo = run.to_stack(tile, files)
-    paths = {d: [run.raw(tile) / n for n in names] for d, names in todo.items()}
+    paths = {} if run.joined else {
+        d: [run.raw(tile) / n for n in names] for d, names in todo.items()}
     absent = [p.name for ps in paths.values() for p in ps if not p.exists()]
     if absent:
         raise SystemExit(f"{len(absent)} files not downloaded, e.g. {absent[0]}")
 
-    if run.family == "modis":
+    if run.family in ("modis", "joined"):
         if not (folder / "biome.npy").exists():
-            raise SystemExit("Land cover is missing; run the download step for this tile")
+            raise SystemExit("Land cover is missing; run the download or match step for this tile")
     elif not (folder / "biome.npy").exists() and todo:
         # land cover from the most recent mid-year file: the most complete coverage
         day = max(todo, key=lambda d: (-abs(int(d[4:]) - 185), d))
@@ -413,9 +456,12 @@ def process(run, tile, a):
         path = folder / f"lai_{year}.npy"
         lai = np.load(path) if path.exists() else np.full((PERIODS, SIZE, SIZE), MISSING, "uint8")
         days = [d for d in todo if d[:4] == year]
-        for day, data in run_jobs(_stack_day, [(d, paths[d], run.cfg["qc"]) for d in days],
-                                  a.workers):
-            lai[(int(day[4:]) - 1) // 8] = data
+        if run.joined:
+            stack_joined(run, tile, {d: todo[d] for d in days}, lai, a.workers)
+        else:
+            for day, data in run_jobs(_stack_day, [(d, paths[d], run.cfg["qc"]) for d in days],
+                                      a.workers):
+                lai[(int(day[4:]) - 1) // 8] = data
         save(path, lambda f: np.save(f, lai))
         done.update({d: todo[d] for d in days})
         save_json(folder / "stacked.json", dict(key=run.stack_key, days=done))
@@ -439,6 +485,20 @@ def process(run, tile, a):
         print("climatology done")
     if a.delete_raw:
         shutil.rmtree(run.raw(tile), ignore_errors=True)
+
+
+def stack_joined(run, tile, days, lai, workers):
+    """Fill one year's stack in place, and record which MODIS satellites each pixel used."""
+    import joined
+    path = run.tile_dir(tile) / f"source_{min(days)[:4]}.npy"
+    source = np.load(path) if path.exists() else np.zeros((PERIODS, SIZE, SIZE), "uint8")
+    used = False
+    for day, data, codes in run_jobs(joined._stack_day, joined.stack_jobs(run, tile, days), workers):
+        lai[(int(day[4:]) - 1) // 8] = data
+        if codes is not None:
+            source[(int(day[4:]) - 1) // 8], used = codes, True
+    if used:
+        save(path, lambda f: np.save(f, source))
 
 
 def climate_done(run, tile, files) -> bool:
@@ -604,8 +664,13 @@ def fill(run, tile, a):
         parts = list(run_jobs(_fill_strip, jobs, a.workers))
         for p, d in dates.items():
             layers = [np.concatenate([x[p][i] for x in parts]) for i in range(4)]
+            more = {}
+            if run.joined:
+                import joined
+                more["source"] = np.where(layers[1] == 0, joined.source_layer(run, tile, f"{d:%Y%j}"),
+                                          np.where(layers[1] == 255, 255, 0)).astype("uint8")
             save(run.filled(tile, d), lambda f: np.savez_compressed(
-                f, **dict(zip(("lai", "method", "gap", "sigma"), layers))))
+                f, **dict(zip(("lai", "method", "gap", "sigma"), layers)), **more))
             land = layers[1] != 255
             print(f"{d}: " + (f"{(layers[1][land] == 0).mean():.1%} observed, "
                               f"{np.isin(layers[1][land], (1, 2)).mean():.1%} filled"
@@ -618,7 +683,7 @@ def _filled_layers(path):
     with np.load(path) as z:
         lai, sigma = (np.where(z[k] >= 0, z[k] / np.float32(100), np.float32(vl.NODATA))
                       .astype("float32") for k in ("lai", "sigma"))
-        return lai, z["method"], z["gap"], sigma
+        return (lai, z["method"], z["gap"], *([z["source"]] if "source" in z else []), sigma)
 
 
 def merge(run, date, a):
@@ -639,11 +704,16 @@ def merge(run, date, a):
     else:
         specs += [("method", "uint8", 255, how, METHODS),
                   ("gap", "uint8", 255, how, GAP_TEXT[run.two_sided])]
+    fills = [vl.NODATA, 255, 255, vl.NODATA]
+    if run.joined:
+        import joined
+        specs.append(("source", "uint8", 255, Resampling.mode if coarse else how, joined.SOURCE_TEXT))
+        fills.insert(3, 255)
     specs.append(("sigma", "float32", vl.NODATA, how, "Expected error of filled values (LAI)"))
 
     def work(item):
         window, sub = item
-        found = vl.source_window(tiles, sub, _filled_layers, (vl.NODATA, 255, 255, vl.NODATA))
+        found = vl.source_window(tiles, sub, _filled_layers, fills)
         if found is None or not (found[0][1] != 255).any():
             return window, None
         layers, src_transform = found
@@ -666,6 +736,8 @@ def merge(run, date, a):
                 SENSORS=",".join(run.cfg["sensors"]), QC_OPTIONS=str(run.cfg["qc"]),
                 CLIMATOLOGY_YEARS="{}-{}".format(*run.cfg["clim_years"]), RESAMPLING=how.name,
                 TILES=",".join("h{:02d}v{:02d}".format(*t) for t in have))
+    if run.joined:
+        tags["ADJUSTED_TO"] = "noaa20"
     with tempfile.TemporaryDirectory(dir=run.dir, prefix="merge_") as tmp:
         names = [Path(tmp) / f"{s[0]}.tif" for s in specs]
         outs = [vl.open_work_file(n, grid, dtype, nodata, tags, desc)
@@ -690,7 +762,7 @@ def merge(run, date, a):
 def status(run):
     n = len(run.tiles)
     left = {
-        "download": [i for i, t in enumerate(run.tiles)
+        "match" if run.joined else "download": [i for i, t in enumerate(run.tiles)
                      if run.files(t) is None],
         "process": [i for i, t in enumerate(run.tiles) if not processed(run, t)],
         "fill": [i for i, t in enumerate(run.tiles)
@@ -700,6 +772,8 @@ def status(run):
         total = len(run.dates) if step == "merge" else n
         print(f"{step:9s} {total - len(items)}/{total} done"
               + (f"; unfinished: {compact(items)}" if items else ""))
+        if step == "match":
+            print("adjust    " + ("done" if (run.dir / "adjust.json").exists() else "not done"))
         if step == "process":
             print("fit       " + ("done" if (run.dir / "params.npz").exists() else "not done"))
 
@@ -708,20 +782,22 @@ def build_parser():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="step", required=True)
-    for step in ("plan", "download", "process", "fit", "fill", "merge", "status", "all"):
+    for step in ("plan", "download", "match", "adjust", "process", "fit", "fill", "merge", "status", "all"):
         s = sub.add_parser(step)
         s.add_argument("--run", type=Path, required=True, help="folder for this run")
         if step == "plan":
-            s.add_argument("--bbox", nargs=4, type=float, required=True,
-                           metavar=("W", "S", "E", "N"))
+            s.add_argument("--bbox", nargs=4, type=float, metavar=("W", "S", "E", "N"))
+            s.add_argument("--join", nargs=3, type=Path, metavar=("MODIS", "SNPP", "NOAA20"),
+                           help="make one adjusted record from three finished runs; --sensors and "
+                                "quality options then come from those runs")
             s.add_argument("--tiles", type=Path, metavar="FILE",
                            help="use only the tiles listed in this file, e.g. tile_lists/conus.txt")
             s.add_argument("--res", type=float, default=0.005)
             s.add_argument("--resampling", choices=["auto", "nearest", "average"], default="auto")
             s.add_argument("--sensors", nargs="+", choices=vl.SENSORS, default=["noaa20"],
                            help="VIIRS (snpp, noaa20, noaa21) or MODIS (terra, aqua); not both")
-            s.add_argument("--clim-years", nargs=2, type=int, required=True,
-                           metavar=("FIRST", "LAST"))
+            s.add_argument("--clim-years", nargs=2, type=int, metavar=("FIRST", "LAST"),
+                           help="required, except with --join (then 2000 2025)")
             s.add_argument("--dates", nargs="+", metavar="YYYY-MM-DD")
             s.add_argument("--date-range", nargs=2, metavar=("START", "END"))
             s.add_argument("--two-sided", action="store_true",
@@ -731,7 +807,7 @@ def build_parser():
                                 "with enough history (keeps Arctic winter empty)")
             vl.add_qc_args(s)
             continue
-        if step in ("download", "process", "fill", "merge"):
+        if step in ("download", "match", "process", "fill", "merge"):
             s.add_argument("--index", type=int, required=True,
                            help="position in the tile list (merge: in the date list)")
         s.add_argument("--workers", type=int, default=default_workers())
@@ -749,10 +825,21 @@ def main(argv=None):
     run = Run(a.run)
     if a.step == "status":
         return status(run)
+    if a.step in ("match", "adjust"):
+        if not run.joined:
+            raise SystemExit(f"{a.step} is only for runs planned with --join")
+        import joined
+    if a.step == "adjust":
+        return joined.adjust(run, a)
     if a.step == "fit":
         return fit(run, a)
     if a.step == "all":
-        for step in (download, process):
+        if run.joined:
+            import joined
+            for tile in run.tiles:
+                joined.match(run, tile, a)
+            joined.adjust(run, a)
+        for step in (process,) if run.joined else (download, process):
             for tile in run.tiles:
                 step(run, tile, a)
         fit(run, a)
@@ -766,6 +853,8 @@ def main(argv=None):
         raise SystemExit(f"--index must be 0 to {len(items) - 1}")
     item = items[a.index]
     print(f"{a.step} {item if a.step == 'merge' else 'h{:02d}v{:02d}'.format(*item)}", flush=True)
+    if a.step == "match":
+        return joined.match(run, item, a)
     return dict(download=download, process=process, fill=fill, merge=merge)[a.step](run, item, a)
 
 
