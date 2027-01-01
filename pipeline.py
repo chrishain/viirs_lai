@@ -46,7 +46,8 @@ LAND_COVER = "MCD12Q1"  # MODIS LAI files carry no biome, unlike VIIRS
 SIZE, PERIODS, MISSING = 2400, gf.PERIODS, gf.MISSING
 ROWS = 120          # tile rows per task
 SMOOTH_REACH = 2    # periods averaged on either side for the smoothed map
-SMOOTH_TEXT = "Gap-filled LAI smoothed over 5 periods, as departures from normal (m2/m2)"
+SMOOTH_TEXT = ("Gap-filled LAI smoothed over 5 periods without the highest and lowest, as "
+               "departures from normal (m2/m2)")
 LOOK_AHEAD = 10     # periods of later data that a two-sided fill can use
 BANDS = 18          # tile rows (v), each 10 degrees of latitude
 MIN_CELL = 5000     # samples a biome/season needs in a latitude band before it is fitted alone
@@ -793,21 +794,27 @@ def smooth_dates(run, date):
 
 @lru_cache(maxsize=32)
 def _smooth_tile(job):
-    """Normal plus the average departure from normal, over observed and filled values alike."""
+    """Normal plus the average departure from normal, over observed and filled values alike.
+
+    The highest and lowest departures are left out first, so the size of a single outlier does not matter.
+    """
     clim_path, paths, periods, centre = job
     clim = np.load(clim_path, mmap_mode="r")
     total, n, top = 0, 0, 0
+    low, high = np.float32(np.inf), np.float32(-np.inf)
     for path, p in zip(paths, periods):
         with np.load(path) as z:
             lai = np.where(z["lai"] >= 0, z["lai"] / np.float32(100), np.nan).astype("float32")
         gone = lai - clim[p].astype("float32")
         ok = np.isfinite(gone)
         total, n = total + np.where(ok, gone, 0), n + ok
+        low, high = np.fmin(low, gone), np.fmax(high, gone)
         top = np.fmax(top, lai)
         if path == paths[centre]:
             now = lai
     with np.errstate(invalid="ignore"):
-        out = np.clip(clim[periods[centre]].astype("float32") + total / np.maximum(n, 1), 0, top)
+        mean = np.where(n >= 3, (total - low - high) / np.maximum(n - 2, 1), total / np.maximum(n, 1))
+        out = np.clip(clim[periods[centre]].astype("float32") + mean, 0, top)
     out = np.where(np.isfinite(out), out, now)  # no normal here: leave the value as it is
     return (np.where(np.isfinite(now), out, vl.NODATA).astype("float32"),)
 

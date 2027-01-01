@@ -223,10 +223,14 @@ def needs_merge(run, date, record) -> bool:
         modified(run.filled(t, date)) > out for t in run.tiles)
 
 
+def smooth_settings(run):
+    return merge_settings(run) | {"method": pl.SMOOTH_TEXT}  # a new method redoes the maps
+
+
 def needs_smooth(run, date, record, filled) -> bool:
     """filled: when each date was last filled."""
     out = modified(run.composite_path(date, "smooth"))
-    return out == 0 or record.get("smooth", {}).get(str(date)) != merge_settings(run) or any(
+    return out == 0 or record.get("smooth", {}).get(str(date)) != smooth_settings(run) or any(
         filled[d] > out for d in pl.smooth_dates(run, date))
 
 
@@ -282,12 +286,12 @@ def main(argv=None):
     record_path = run.dir / "local.json"
     record = pl.load_json(record_path, {})
     begin = time.time()
-    def map_step(step, needed):
+    def map_step(step, settings, needed):
         dates = [(i, str(d)) for i, d in enumerate(run.dates) if needed(d)]
         print(f"{step}: {len(dates)} of {len(run.dates)} dates need it", flush=True)
 
         def made(date):  # saved one by one, so a crash doesn't lose the finished ones
-            record.setdefault(step, {})[date] = merge_settings(run)
+            record.setdefault(step, {})[date] = settings(run)
             pl.save_json(record_path, record)
 
         run_many(run, step, dates, merges, "--workers", min(MERGE_WORKERS, a.cores), done=made)
@@ -306,10 +310,10 @@ def main(argv=None):
             todo = [(i, tile_name(t)) for i, t in enumerate(run.tiles) if needs_fill(run, t)]
             print(f"fill: {len(todo)} of {len(run.tiles)} tiles need it", flush=True)
             run_many(run, "fill", todo, jobs, "--workers", workers)
-            map_step("merge", lambda d: needs_merge(run, d, record))
+            map_step("merge", merge_settings, lambda d: needs_merge(run, d, record))
         if a.smooth or a.smooth_only:
             filled = {d: max(modified(run.filled(t, d)) for t in run.tiles) for d in run.dates}
-            map_step("smooth", lambda d: needs_smooth(run, d, record, filled))
+            map_step("smooth", smooth_settings, lambda d: needs_smooth(run, d, record, filled))
     finally:
         stop_children()  # nothing may keep running in the background
     print(f"finished in {(time.time() - begin) / 60:.1f} min; "

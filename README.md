@@ -252,19 +252,33 @@ python run_local.py --run /scratch/lai_conus_joined --cores 32 --smooth-only
 
 Or add `--smooth` to a full `run_local.py` command. The dates must be consecutive 8-day periods, as
 `--date-range` gives. Each value is the normal for the time of year plus the average departure from
-normal over five periods (about 40 days), using observed and filled values. The first and last two
-dates average fewer periods.
+normal over five periods (about 40 days), using observed and filled values. The highest and lowest
+of the five are left out first, which removes single outliers. The first and last two dates use
+fewer periods.
 
 Tested on six tiles in 2020 by comparing Suomi NPP with NOAA-20, and by hiding real observations:
 
 | Typical error (RMSE, LAI) | `*_lai.tif` | `*_smooth.tif` |
 |---|---|---|
-| Against NOAA-20, where observed | 0.86 | 0.68 |
-| Against NOAA-20, where filled | 0.85 | 0.86 |
-| Against hidden observations | 0.84 | 0.85 |
+| Against NOAA-20, where observed | 0.86 | 0.67 |
+| Against NOAA-20, where filled | 0.85 | 0.85 |
+| Against hidden observations | 0.84 | 0.84 |
 
 Use it for seasonal curves and averages. Use `*_lai.tif` for sudden events: smoothing blurs harvests
-and storm damage, which kept only about 55-70% of their drop outside the Amazon in a similar test.
+and storm damage. Window lengths compared in 2021 (the share of a sudden drop that is kept leaves out
+the Amazon tile):
+
+| Periods averaged | Error against NOAA-20 | Sudden drop kept |
+|---|---|---|
+| 1 (not smoothed) | 0.87 | 100% |
+| 3, all used | 0.71 | 79% |
+| 5, all used | 0.69 | 52% |
+| **5, without highest and lowest** | **0.68** | **57%** |
+| 7, without highest and lowest | 0.68 | 36% |
+| 9, without highest and lowest | 0.68 | 22% |
+
+Removing outliers before filling the gaps did not improve the filled values.
+
 `smooth_test.py` compares Savitzky-Golay gap filling with the pipeline's fill, which matched or beat it
 (to within 0.001 LAI) on every tile.
 

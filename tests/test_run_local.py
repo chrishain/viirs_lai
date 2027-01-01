@@ -135,6 +135,12 @@ def test_smooth_only_uses_the_finished_run(local, capsys):
     assert "smooth: 3 of 3" in out and "fill" not in out and "download" not in out
     now = {p.name: p.stat().st_mtime_ns for p in (run.dir / "composites").iterdir()}
     assert len(now) == len(done) + 3 and all(now[k] == v for k, v in done.items())
+    record = pl.load_json(run.dir / "local.json")
+    for d in record["smooth"]:
+        record["smooth"][d].pop("method")  # maps from before outliers were removed are made again
+    pl.save_json(run.dir / "local.json", record)
+    go("--smooth-only")
+    assert "smooth: 3 of 3" in capsys.readouterr().out
     go("--smooth", "--keep-raw")
     out = capsys.readouterr().out
     assert "fill: 0 of" in out and "merge: 0 of 3" in out and "smooth: 0 of 3" in out

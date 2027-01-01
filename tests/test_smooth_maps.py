@@ -42,7 +42,10 @@ def expected(lai, clim, i):
     near = range(max(0, i - 2), min(len(DATES), i + 3))
     x = np.where(lai < 0, np.nan, lai / 100.0)
     with np.errstate(all="ignore"):
-        gone = np.nanmean([x[j] - clim[p[j]] for j in near], axis=0)
+        gone = np.sort([x[j] - clim[p[j]] for j in near], axis=0)  # NaN sorts last
+        n = np.isfinite(gone).sum(axis=0)
+        keep = np.arange(len(near))[:, None, None]
+        gone = np.nanmean(np.where((n < 3) | ((keep > 0) & (keep < n - 1)), gone, np.nan), axis=0)
         out = np.clip(clim[p[i]] + gone, 0, np.nanmax(x[list(near)], axis=0))
     out = np.where(np.isfinite(clim[p[i]]), out, x[i])
     return np.where(np.isfinite(x[i]), out, vl.NODATA)
@@ -57,6 +60,22 @@ def test_values_across_a_new_year_and_at_both_ends(run):
         job = (str(r.tile_dir(TILE) / "clim.npy"), tuple(str(r.filled(TILE, d)) for d in near),
                tuple(pl.period_index(d) for d in near), near.index(DATES[i]))
         assert np.allclose(pl._smooth_tile(job)[0], expected(lai, clim, i), atol=2e-3)
+
+
+def test_size_of_an_outlier_does_not_matter(run):
+    r, lai, _ = run
+    d = DATES[3]
+    job = (str(r.tile_dir(TILE) / "clim.npy"), tuple(str(r.filled(TILE, x)) for x in DATES[1:6]),
+           tuple(pl.period_index(x) for x in DATES[1:6]), 2)
+    results = []
+    for spike in (650, 690):  # the highest value, then higher still
+        x = np.minimum(lai[3], 600)
+        x[10] = spike
+        with np.load(r.filled(TILE, d)) as z:
+            np.savez(r.filled(TILE, d), **{**z, "lai": x})
+        pl._smooth_tile.cache_clear()
+        results.append(pl._smooth_tile(job)[0][10])
+    assert np.allclose(*results, atol=1e-5) and results[0].max() < 6
 
 
 def test_map_is_added_and_nothing_else_changes(run, capsys):
