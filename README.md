@@ -241,6 +241,17 @@ the new files are downloaded and stacked.
 
 `RUN/fit_report.md` compares errors with and without the anomaly for each latitude band.
 
+### Time series of one pixel
+
+```bash
+python plot_pixel.py --run /scratch/lai_conus_joined --lat 35.05 --lon -80.50 \
+    --start 2000-02-18 --end 2026-12-19
+```
+
+This saves a plot and a CSV of the same values in the current folder; `--out` chooses another
+name. It works on any run with merged maps. Dots show observations, coloured by satellite, and
+open circles show filled values with their expected error.
+
 ### Past dates: two-sided filling
 
 By default only earlier data is used, as in near real time. For past dates, add `--two-sided` to
