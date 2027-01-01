@@ -21,13 +21,14 @@ import numpy as np
 import rasterio
 from rasterio.windows import Window
 
-LAYERS = ("method", "pctobs", "gap", "sigma", "source")  # a run has method or pctobs, not both
+LAYERS = ("method", "pctobs", "gap", "sigma", "source", "smooth")  # a run has method or pctobs, not both
 METHODS = {0: "observed", 1: "normal + anomaly", 2: "normal only", 3: "not filled"}
 SOURCES = {1: "Terra", 2: "Aqua", 3: "Terra + Aqua", 4: "Suomi NPP", 5: "NOAA-20"}
 SENSORS = {"terra": "Terra", "aqua": "Aqua", "snpp": "Suomi NPP", "noaa20": "NOAA-20", "noaa21": "NOAA-21"}
 COLORS = {"MODIS": "#257de0", "Suomi NPP": "#f47230", "NOAA-20": "#00b894"}
 INK, SOFT, GRID, AXIS, LINE = "#191919", "#666666", "#e7e7e7", "#c2c2c2", "#9c9c9c"
-COLUMNS = ["date", "lai", "status", "satellite", "expected_error", "gap_periods", "percent_observed"]
+COLUMNS = ["date", "lai", "status", "satellite", "expected_error", "gap_periods", "percent_observed",
+           "smoothed"]
 
 
 def find_maps(folder, start, end):
@@ -74,7 +75,7 @@ def read_date(item, lon, lat, satellite):
         satellite = SOURCES.get(int(v["source"]), "")
     return dict(date=day, lai=lai, status=status, satellite=satellite if seen else "",
                 expected_error=None if seen else v["sigma"], gap_periods=v["gap"],
-                percent_observed=v["pctobs"])
+                percent_observed=v["pctobs"], smoothed=v["smooth"])
 
 
 def read_series(folder, lon, lat, start, end, threads=16):
@@ -115,15 +116,21 @@ def draw(rows, title, path):
     size = 5.5 if len(rows) <= 150 else 4 if len(rows) <= 500 else 2.8
     fig, ax = plt.subplots(figsize=(13, 4.8), dpi=150)
 
-    days, lai = [], []  # break the line where a map is missing
+    days, lai, smoothed = [], [], []  # break the lines where a map is missing
     for r in rows:
         if days and (r["date"] - days[-1]).days > 8:
             days.append(days[-1] + dt.timedelta(days=1))
             lai.append(np.nan)
+            smoothed.append(np.nan)
         days.append(r["date"])
         lai.append(np.nan if r["lai"] is None else r["lai"])
-    ax.plot(days, lai, color=LINE if len(rows) <= 500 else AXIS, lw=1.3 if len(rows) <= 500 else 0.8, zorder=2,
-            solid_joinstyle="round")
+        smoothed.append(np.nan if r["smoothed"] is None else r["smoothed"])
+    if np.isfinite(smoothed).any():  # replaces the line that joins the dots
+        ax.plot(days, smoothed, color=INK, lw=1.8 if len(rows) <= 500 else 1, zorder=5,
+                solid_joinstyle="round", label="Smoothed")
+    else:
+        ax.plot(days, lai, color=LINE if len(rows) <= 500 else AXIS, lw=1.3 if len(rows) <= 500 else 0.8, zorder=2,
+                solid_joinstyle="round")
     if filled:
         errors = [r["expected_error"] or 0 for r in filled]
         below = [min(e, r["lai"]) for e, r in zip(errors, filled)]  # LAI can't be negative
@@ -152,7 +159,7 @@ def draw(rows, title, path):
         spine.set_color(AXIS)
     ax.tick_params(colors=SOFT, length=0)
     ax.set_title(title, loc="left", color=INK, fontsize=12, pad=30)
-    ax.legend(loc="lower left", bbox_to_anchor=(-0.008, 1.0), ncols=4, frameon=False,
+    ax.legend(loc="lower left", bbox_to_anchor=(-0.008, 1.0), ncols=5, frameon=False,
               labelcolor=SOFT, fontsize=9, handletextpad=0.3, columnspacing=1.5)
     fig.savefig(path, bbox_inches="tight", facecolor="white")
     plt.close(fig)

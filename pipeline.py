@@ -9,6 +9,7 @@ a scheduler can run many at once. Steps can be rerun safely; finished work is sk
     fit       fit the anomaly fading from all tiles together
     fill      fill one tile for every requested date
     merge     mosaic and reproject one date to COGs
+    smooth    optional: one more COG per date, smoothed over time
     status    list what is unfinished
     all       run everything in order on one machine
 
@@ -44,6 +45,8 @@ import viirs_lai as vl
 LAND_COVER = "MCD12Q1"  # MODIS LAI files carry no biome, unlike VIIRS
 SIZE, PERIODS, MISSING = 2400, gf.PERIODS, gf.MISSING
 ROWS = 120          # tile rows per task
+SMOOTH_REACH = 2    # periods averaged on either side for the smoothed map
+SMOOTH_TEXT = "Gap-filled LAI smoothed over 5 periods, as departures from normal (m2/m2)"
 LOOK_AHEAD = 10     # periods of later data that a two-sided fill can use
 BANDS = 18          # tile rows (v), each 10 degrees of latitude
 MIN_CELL = 5000     # samples a biome/season needs in a latitude band before it is fitted alone
@@ -686,14 +689,18 @@ def _filled_layers(path):
         return (lai, z["method"], z["gap"], *([z["source"]] if "source" in z else []), sigma)
 
 
-def merge(run, date, a):
+def tiles_for(run, date, a):
     have = [t for t in run.tiles if run.filled(t, date).exists()]
     if len(have) < len(run.tiles):
         missing = compact(i for i, t in enumerate(run.tiles) if t not in have)
         if not a.allow_missing or not have:
             raise SystemExit(f"{date}: tiles not filled yet: {missing}")
         print(f"WARNING: merging without tiles {missing}")
-    grid = vl.make_grid(run.cfg["bbox"], run.cfg["res"])
+    return have
+
+
+def merge(run, date, a):
+    have = tiles_for(run, date, a)
     how = vl.pick_resampling(run.cfg["res"], run.cfg["resampling"])
     coarse = how != Resampling.nearest
     tiles = [(*t, str(run.filled(t, date))) for t in have]
@@ -711,15 +718,28 @@ def merge(run, date, a):
         fills.insert(3, 255)
     specs.append(("sigma", "float32", vl.NODATA, how, "Expected error of filled values (LAI)"))
 
+    def prepare(layers):
+        m = layers[1]
+        if not (m != 255).any():
+            return None
+        if coarse:
+            layers[1] = np.where(m <= 2, np.where(m == 0, 100, 0), vl.NODATA).astype("float32")
+        return layers
+
+    write_maps(run, date, have, tiles, specs, fills, _filled_layers, prepare, a.workers)
+
+
+def write_maps(run, date, have, tiles, specs, fills, read, prepare, workers, **more_tags):
+    """Mosaic and reproject tiles to one COG per entry in specs, block by block."""
+    grid = vl.make_grid(run.cfg["bbox"], run.cfg["res"])
+
     def work(item):
         window, sub = item
-        found = vl.source_window(tiles, sub, _filled_layers, fills)
-        if found is None or not (found[0][1] != 255).any():
+        found = vl.source_window(tiles, sub, read, fills)
+        layers = None if found is None else prepare(found[0])
+        if layers is None:
             return window, None
-        layers, src_transform = found
-        if coarse:
-            m = layers[1]
-            layers[1] = np.where(m <= 2, np.where(m == 0, 100, 0), vl.NODATA).astype("float32")
+        src_transform = found[1]
         out = []
         for data, (_, dtype, nodata, method, _) in zip(layers, specs):
             dst = np.full((sub[2], sub[1]), nodata, dtype)
@@ -734,8 +754,8 @@ def merge(run, date, a):
     start, end = vl.period_for(date)
     tags = dict(PERIOD_START=str(start), PERIOD_END=str(end), GAP_FILLED="two-sided" if run.two_sided else "past data only",
                 SENSORS=",".join(run.cfg["sensors"]), QC_OPTIONS=str(run.cfg["qc"]),
-                CLIMATOLOGY_YEARS="{}-{}".format(*run.cfg["clim_years"]), RESAMPLING=how.name,
-                TILES=",".join("h{:02d}v{:02d}".format(*t) for t in have))
+                CLIMATOLOGY_YEARS="{}-{}".format(*run.cfg["clim_years"]), RESAMPLING=specs[0][3].name,
+                TILES=",".join("h{:02d}v{:02d}".format(*t) for t in have), **more_tags)
     if run.joined:
         tags["ADJUSTED_TO"] = "noaa20"
     with tempfile.TemporaryDirectory(dir=run.dir, prefix="merge_") as tmp:
@@ -743,8 +763,8 @@ def merge(run, date, a):
         outs = [vl.open_work_file(n, grid, dtype, nodata, tags, desc)
                 for n, (_, dtype, nodata, _, desc) in zip(names, specs)]
         try:
-            with ThreadPoolExecutor(a.workers) as pool:
-                for window, data in vl.in_order(pool, work, vl.blocks(grid), 2 * a.workers):
+            with ThreadPoolExecutor(workers) as pool:
+                for window, data in vl.in_order(pool, work, vl.blocks(grid), 2 * workers):
                     for dst, x in zip(outs, data or []):
                         dst.write(x, 1, window=window)
         finally:
@@ -758,6 +778,57 @@ def merge(run, date, a):
             print("wrote", path)
 
 
+# ---------- smooth ----------
+def smooth_dates(run, date):
+    """Dates averaged for one smoothed map. Fewer only at either end of the run's dates."""
+    i = run.dates.index(date)
+    periods = [vl.period_for(d)[0] for d in run.dates]
+    near = range(max(0, i - SMOOTH_REACH), min(len(periods), i + SMOOTH_REACH + 1))
+    # the last period of a year is shorter, so a step is 5 to 8 days
+    if len(near) < 2 or any((periods[j + 1] - periods[j]).days > 8 for j in near[:-1]):
+        raise SystemExit(f"{date}: smoothing needs the 8-day periods on either side; plan the run "
+                         "with --date-range")
+    return [run.dates[j] for j in near]
+
+
+@lru_cache(maxsize=32)
+def _smooth_tile(job):
+    """Normal plus the average departure from normal, over observed and filled values alike."""
+    clim_path, paths, periods, centre = job
+    clim = np.load(clim_path, mmap_mode="r")
+    total, n, top = 0, 0, 0
+    for path, p in zip(paths, periods):
+        with np.load(path) as z:
+            lai = np.where(z["lai"] >= 0, z["lai"] / np.float32(100), np.nan).astype("float32")
+        gone = lai - clim[p].astype("float32")
+        ok = np.isfinite(gone)
+        total, n = total + np.where(ok, gone, 0), n + ok
+        top = np.fmax(top, lai)
+        if path == paths[centre]:
+            now = lai
+    with np.errstate(invalid="ignore"):
+        out = np.clip(clim[periods[centre]].astype("float32") + total / np.maximum(n, 1), 0, top)
+    out = np.where(np.isfinite(out), out, now)  # no normal here: leave the value as it is
+    return (np.where(np.isfinite(now), out, vl.NODATA).astype("float32"),)
+
+
+def smooth(run, date, a):
+    """One more map per date, made from the filled tiles. Changes no other file."""
+    dates = smooth_dates(run, date)
+    have = [t for t in tiles_for(run, date, a)
+            if all(run.filled(t, d).exists() for d in dates)]
+    if not have or (len(have) < len(run.tiles) and not a.allow_missing):
+        raise SystemExit(f"{date}: tiles not filled yet for the dates around it")
+    periods = tuple(period_index(d) for d in dates)
+    tiles = [(*t, (str(run.tile_dir(t) / "clim.npy"), tuple(str(run.filled(t, d)) for d in dates),
+                   periods, dates.index(date))) for t in have]
+    how = vl.pick_resampling(run.cfg["res"], run.cfg["resampling"])
+    write_maps(run, date, have, tiles, [("smooth", "float32", vl.NODATA, how, SMOOTH_TEXT)],
+               [vl.NODATA], _smooth_tile,
+               lambda layers: layers if (layers[0] != vl.NODATA).any() else None, a.workers,
+               SMOOTHED_FROM=f"{dates[0]} to {vl.period_for(dates[-1])[1]}")
+
+
 # ---------- status and command line ----------
 def status(run):
     n = len(run.tiles)
@@ -768,8 +839,11 @@ def status(run):
         "fill": [i for i, t in enumerate(run.tiles)
                  if not all(run.filled(t, d).exists() for d in run.dates)],
         "merge": [i for i, d in enumerate(run.dates) if not run.composite_path(d, "sigma").exists()]}
+    rough = [i for i, d in enumerate(run.dates) if not run.composite_path(d, "smooth").exists()]
+    if len(rough) < len(run.dates):  # optional, so only shown once started
+        left["smooth"] = rough
     for step, items in left.items():
-        total = len(run.dates) if step == "merge" else n
+        total = len(run.dates) if step in ("merge", "smooth") else n
         print(f"{step:9s} {total - len(items)}/{total} done"
               + (f"; unfinished: {compact(items)}" if items else ""))
         if step == "match":
@@ -782,7 +856,7 @@ def build_parser():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="step", required=True)
-    for step in ("plan", "download", "match", "adjust", "process", "fit", "fill", "merge", "status", "all"):
+    for step in ("plan", "download", "match", "adjust", "process", "fit", "fill", "merge", "smooth", "status", "all"):
         s = sub.add_parser(step)
         s.add_argument("--run", type=Path, required=True, help="folder for this run")
         if step == "plan":
@@ -807,9 +881,9 @@ def build_parser():
                                 "with enough history (keeps Arctic winter empty)")
             vl.add_qc_args(s)
             continue
-        if step in ("download", "match", "process", "fill", "merge"):
+        if step in ("download", "match", "process", "fill", "merge", "smooth"):
             s.add_argument("--index", type=int, required=True,
-                           help="position in the tile list (merge: in the date list)")
+                           help="position in the tile list (merge, smooth: in the date list)")
         s.add_argument("--workers", type=int, default=default_workers())
         s.add_argument("--delete-raw", action="store_true",
                        help="process: delete this tile's downloads once stacked")
@@ -848,14 +922,15 @@ def main(argv=None):
         for date in run.dates:
             merge(run, date, a)
         return None
-    items = run.dates if a.step == "merge" else run.tiles
+    by_date = a.step in ("merge", "smooth")
+    items = run.dates if by_date else run.tiles
     if not 0 <= a.index < len(items):
         raise SystemExit(f"--index must be 0 to {len(items) - 1}")
     item = items[a.index]
-    print(f"{a.step} {item if a.step == 'merge' else 'h{:02d}v{:02d}'.format(*item)}", flush=True)
+    print(f"{a.step} {item if by_date else 'h{:02d}v{:02d}'.format(*item)}", flush=True)
     if a.step == "match":
         return joined.match(run, item, a)
-    return dict(download=download, process=process, fill=fill, merge=merge)[a.step](run, item, a)
+    return dict(download=download, process=process, fill=fill, merge=merge, smooth=smooth)[a.step](run, item, a)
 
 
 if __name__ == "__main__":

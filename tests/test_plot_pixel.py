@@ -77,3 +77,9 @@ def test_clear_errors(run, tmp_path):
         go(run, out, "2015-01-01", "2015-12-31")
     with pytest.raises(SystemExit, match="before --start"):
         go(run, out, "2015-01-01", "2014-12-31")
+
+
+def test_smoothed_line_when_there_are_smoothed_maps(run, tmp_path):
+    write(run / "composites", DAYS[1], "smooth", 2.2, -9999)
+    rows = go(run, tmp_path / "a.png")
+    assert [r["smoothed"] for r in rows] == ["", "2.20", "", "", ""]

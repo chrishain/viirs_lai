@@ -241,6 +241,33 @@ the new files are downloaded and stacked.
 
 `RUN/fit_report.md` compares errors with and without the anomaly for each latitude band.
 
+### Smoothed maps (optional)
+
+Single 8-day values are noisy. For a run that is already filled, this adds `*_smooth.tif` for every
+date and changes no other file:
+
+```bash
+python run_local.py --run /scratch/lai_conus_joined --cores 32 --smooth-only
+```
+
+Or add `--smooth` to a full `run_local.py` command. The dates must be consecutive 8-day periods, as
+`--date-range` gives. Each value is the normal for the time of year plus the average departure from
+normal over five periods (about 40 days), using observed and filled values. The first and last two
+dates average fewer periods.
+
+Tested on six tiles in 2020 by comparing Suomi NPP with NOAA-20, and by hiding real observations:
+
+| Typical error (RMSE, LAI) | `*_lai.tif` | `*_smooth.tif` |
+|---|---|---|
+| Against NOAA-20, where observed | 0.86 | 0.68 |
+| Against NOAA-20, where filled | 0.85 | 0.86 |
+| Against hidden observations | 0.84 | 0.85 |
+
+Use it for seasonal curves and averages. Use `*_lai.tif` for sudden events: smoothing blurs harvests
+and storm damage, which kept only about 55-70% of their drop outside the Amazon in a similar test.
+`smooth_test.py` compares Savitzky-Golay gap filling with the pipeline's fill, which matched or beat it
+(to within 0.001 LAI) on every tile.
+
 ### Time series of one pixel
 
 ```bash
@@ -250,7 +277,8 @@ python plot_pixel.py --run /scratch/lai_conus_joined --lat 35.05 --lon -80.50 \
 
 This saves a plot and a CSV of the same values in the current folder; `--out` chooses another
 name. It works on any run with merged maps. Dots show observations, coloured by satellite, and
-open circles show filled values with their expected error.
+open circles show filled values with their expected error. A dark line shows the smoothed values, if
+the run has them.
 
 ### Past dates: two-sided filling
 

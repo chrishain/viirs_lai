@@ -119,3 +119,22 @@ def test_crash_during_merge_keeps_the_finished_dates(local, capsys, monkeypatch)
     go("--keep-raw")
     out = capsys.readouterr().out
     assert "fill: 0 of 2" in out and "merge: 1 of 2" in out
+
+
+def test_smooth_only_uses_the_finished_run(local, capsys):
+    run, go = local
+    cfg = pl.load_json(run.dir / "config.json")
+    with pytest.raises(SystemExit, match="--date-range"):
+        go("--smooth")  # a single date can't be smoothed, and this is said before any work
+    pl.save_json(run.dir / "config.json", {**cfg, "dates": ["2025-06-26", "2025-07-04", "2025-07-12"]})
+    go("--keep-raw")
+    done = {p.name: p.stat().st_mtime_ns for p in (run.dir / "composites").iterdir()}
+    capsys.readouterr()
+    go("--smooth-only")
+    out = capsys.readouterr().out
+    assert "smooth: 3 of 3" in out and "fill" not in out and "download" not in out
+    now = {p.name: p.stat().st_mtime_ns for p in (run.dir / "composites").iterdir()}
+    assert len(now) == len(done) + 3 and all(now[k] == v for k, v in done.items())
+    go("--smooth", "--keep-raw")
+    out = capsys.readouterr().out
+    assert "fill: 0 of" in out and "merge: 0 of 3" in out and "smooth: 0 of 3" in out

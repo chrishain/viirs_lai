@@ -223,6 +223,13 @@ def needs_merge(run, date, record) -> bool:
         modified(run.filled(t, date)) > out for t in run.tiles)
 
 
+def needs_smooth(run, date, record, filled) -> bool:
+    """filled: when each date was last filled."""
+    out = modified(run.composite_path(date, "smooth"))
+    return out == 0 or record.get("smooth", {}).get(str(date)) != merge_settings(run) or any(
+        filled[d] > out for d in pl.smooth_dates(run, date))
+
+
 # ---------- command line ----------
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
@@ -237,6 +244,10 @@ def build_parser():
                    help="use the files already downloaded, without contacting NASA")
     p.add_argument("--keep-raw", action="store_true",
                    help="keep downloaded files after each tile is processed")
+    p.add_argument("--smooth", action="store_true",
+                   help="also make a smoothed LAI map for every date, *_smooth.tif")
+    p.add_argument("--smooth-only", action="store_true",
+                   help="make just the smoothed maps of a run that is already filled")
     p.add_argument("--dry-run", action="store_true",
                    help="show how the machine would be shared, then stop")
     return p
@@ -249,6 +260,9 @@ def main(argv=None):
     if plan_args:
         pl.main(["plan", "--run", str(a.run), *plan_args])
     run = pl.Run(a.run)
+    if a.smooth or a.smooth_only:
+        for d in run.dates:  # stop now rather than after hours of filling
+            pl.smooth_dates(run, d)
     memory = a.mem_gb
     if memory is None and (free := available_gb()) is not None:
         memory = 0.8 * free
@@ -268,28 +282,34 @@ def main(argv=None):
     record_path = run.dir / "local.json"
     record = pl.load_json(record_path, {})
     begin = time.time()
+    def map_step(step, needed):
+        dates = [(i, str(d)) for i, d in enumerate(run.dates) if needed(d)]
+        print(f"{step}: {len(dates)} of {len(run.dates)} dates need it", flush=True)
+
+        def made(date):  # saved one by one, so a crash doesn't lose the finished ones
+            record.setdefault(step, {})[date] = merge_settings(run)
+            pl.save_json(record_path, record)
+
+        run_many(run, step, dates, merges, "--workers", min(MERGE_WORKERS, a.cores), done=made)
+
     try:
-        print("match, adjust and process" if run.joined else "download and process", flush=True)
-        (join_and_process if run.joined else download_and_process)(run, a, jobs, workers)
+        if not a.smooth_only:
+            print("match, adjust and process" if run.joined else "download and process", flush=True)
+            (join_and_process if run.joined else download_and_process)(run, a, jobs, workers)
 
-        if needs_fit(run, record):
-            print("fit", flush=True)
-            finish("fit", [] if run_step(run, "fit", "all") else ["all"])
-            record["fit"] = fit_settings(run)
-            pl.save_json(record_path, record)
+            if needs_fit(run, record):
+                print("fit", flush=True)
+                finish("fit", [] if run_step(run, "fit", "all") else ["all"])
+                record["fit"] = fit_settings(run)
+                pl.save_json(record_path, record)
 
-        todo = [(i, tile_name(t)) for i, t in enumerate(run.tiles) if needs_fill(run, t)]
-        print(f"fill: {len(todo)} of {len(run.tiles)} tiles need it", flush=True)
-        run_many(run, "fill", todo, jobs, "--workers", workers)
-
-        dates = [(i, str(d)) for i, d in enumerate(run.dates) if needs_merge(run, d, record)]
-        print(f"merge: {len(dates)} of {len(run.dates)} dates need it", flush=True)
-
-        def merged(date):  # saved one by one, so a crash doesn't lose the finished ones
-            record.setdefault("merge", {})[date] = merge_settings(run)
-            pl.save_json(record_path, record)
-
-        run_many(run, "merge", dates, merges, "--workers", min(MERGE_WORKERS, a.cores), done=merged)
+            todo = [(i, tile_name(t)) for i, t in enumerate(run.tiles) if needs_fill(run, t)]
+            print(f"fill: {len(todo)} of {len(run.tiles)} tiles need it", flush=True)
+            run_many(run, "fill", todo, jobs, "--workers", workers)
+            map_step("merge", lambda d: needs_merge(run, d, record))
+        if a.smooth or a.smooth_only:
+            filled = {d: max(modified(run.filled(t, d)) for t in run.tiles) for d in run.dates}
+            map_step("smooth", lambda d: needs_smooth(run, d, record, filled))
     finally:
         stop_children()  # nothing may keep running in the background
     print(f"finished in {(time.time() - begin) / 60:.1f} min; "
