@@ -282,6 +282,30 @@ Removing outliers before filling the gaps did not improve the filled values.
 `smooth_test.py` compares Savitzky-Golay gap filling with the pipeline's fill, which matched or beat it
 (to within 0.001 LAI) on every tile.
 
+### Coarser maps
+
+`aggregate.py` averages the smoothed maps to a coarser grid, for example 0.04°:
+
+```bash
+python aggregate.py --run /scratch/lai_conus_joined --res 0.04 --workers 32
+```
+
+For each date, `RUN/composites_0.04deg` gets:
+
+- `*_smooth.tif`: area-weighted mean of the pixels that have LAI
+- `*_smooth_pctvalid.tif`: percentage of the cell's area that had LAI. The rest is water, city or bare
+  ground, or lies outside the maps
+
+The mean describes the vegetated part of a cell. For a mean over the whole cell, counting the rest as
+zero, multiply by `pctvalid / 100`. Cells with LAI on less than half their area are left empty;
+`--min-valid 0` keeps them all. `--res` also takes fractions such as `1/12`, `--start` and `--end`
+limit the dates, and `--layer lai` uses the unsmoothed maps. Cell edges are multiples of the
+resolution from 180° W, 90° N. Rerunning skips finished dates.
+
+On tile h11v05 the 0.04° values had a typical error of 0.03 LAI against averaging the original 500 m
+pixels directly. Planning a run with `--res 0.04` gave 0.16, because GDAL averages over a box drawn
+around each slanted cell, so aggregate the 0.005° maps instead.
+
 ### Time series of one pixel
 
 ```bash
